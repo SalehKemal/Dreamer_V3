@@ -1,0 +1,484 @@
+import torch
+import matplotlib.pyplot as plt
+import networks as N
+import loss as L
+import utils as U
+import numpy as np
+import optimizer as O
+import copy 
+import os
+import torch.nn as nn
+import world_model as wm
+import pickle
+
+
+class agent_dreamer:
+    def __init__(self,**kwargs):
+        super().__init__()
+        self.cfg=kwargs.get('config',None)
+        self.obs_type=kwargs.get('obs_type',1)  # 0=vector only, 1=image only, 2 =both
+        self.obs_vec_shape=kwargs.get('obs_vec_shape',None)
+        self.img_chanls=kwargs.get('img_chanls',3)
+        self.image_shape=(self.img_chanls,*self.cfg.image_shape)
+
+        self.action_shape=kwargs.get('action_shape',None)
+        self.action_min=kwargs.get('action_min',None)
+        self.action_max=kwargs.get('action_max',None)
+
+        
+        self.continous=kwargs.get('is_continous',1) #1 if actions are continous 0 for discrete
+        self.discrete_space=kwargs.get('discrete_space',None) # range of actions space if discrete
+
+        self.net_device=torch.device("cuda")
+        self.batch_size=self.cfg.batch_size
+        self.batch_length=self.cfg.batch_length
+        self.num_envs=self.cfg.num_envs
+        self.eval_envs=self.cfg.eval_envs
+
+        self.world_model=wm.World_model(obs_type=self.obs_type,obs_vec_shape=self.obs_vec_shape,img_chanls=self.img_chanls,
+                                        action_shape=self.action_shape,config=self.cfg).to(self.net_device)
+        
+    
+        
+        self.world_optimizer=O.LaProp(params=self.world_model.parameters())
+        #self.world_optimizer=torch.optim.Adam(params=self.world_model.named_parameters(),lr=1e-4,eps=1e-8)
+
+        self.actor=N.actor(self.action_shape,self.action_min,self.action_max,self.continous,self.cfg,self.discrete_space).to(self.net_device)
+        self.actor_optimizer=O.LaProp(params=self.actor.parameters())
+        #self.actor_optimizer=torch.optim.Adam(params=self.actor.named_parameters(),lr=3e-5,eps=1e-5)
+
+        self.env_actor=self.act_env
+        self.greedy_actor=self.act_greedy
+        self.learn_actor=self.act_learner
+
+        self.critic=N.critic(self.cfg).to(self.net_device)
+        self.critic_optimizer=O.LaProp(params=self.critic.parameters())
+        #self.critic_optimizer=torch.optim.Adam(params=self.critic.named_parameters(),lr=3e-5,eps=1e-5)
+
+        self.target_critic=copy.deepcopy(self.critic)
+        self.target_critic.eval()
+        self.Perc_Normalizer=L.percentileNormalizer().to(self.net_device)
+
+        #initalize parameters
+        self.buffer_capacity=self.cfg.buffer_capacity
+        self.latent_shape=self.cfg.latents*(self.cfg.units//16)
+        self.recurrent_shape=self.cfg.units*self.cfg.gru.blocks
+        self.buffers=[U.ReplayBuffer(self.buffer_capacity//self.num_envs,self.image_shape,self.obs_vec_shape,
+                                   self.action_shape,self.latent_shape,self.recurrent_shape,self.obs_type) for _ in range(self.num_envs)]
+        
+        self.total_envsteps=0
+        self.total_gradients=0
+
+        self.compiled_world_rollout=torch.compile(self.world_rollout)
+        self.eval_metrics={
+            "Env Steps":[],
+            "Mean Return":[],
+            "Std Return":[]
+        }
+
+        self.world_metrics={
+            "Grad steps":[],
+            "Recon loss":[],
+            "Rew loss": [],
+            "Cont loss": [],
+            "Dyn loss":[],
+            "Rep loss":[],
+        }
+
+        self.behaviour_metrics={
+            "Grad steps":[],
+            "Critic loss": [],
+            "Actor loss":[],
+            "log_prob_loss":[],
+            "entropy_loss":[],
+            "Advantage_mean":[],
+        }
+    
+    @torch.inference_mode()
+    def env_steps(self,envs,steps_to_take,random=False): #steps to take should be divisible by num_envs*act_repeat for exact stop 
+        steps_taken=0
+
+        while steps_taken<steps_to_take:
+
+            ### check and reset terminal envs
+            done_indices=[i for i, d in enumerate(self.dones) if d]
+            if done_indices:# first compute latent and recurr for terminal state and store in buffer. then reset done envs 
+                recurr_temp = self.prev_recurr[done_indices]
+                latent_temp = self.prev_latent[done_indices]
+                action_temp = self.prev_action[done_indices]
+                obs_temp=[self.obs[i] for i in done_indices]
+                is_start_temp=torch.zeros((len(done_indices),1),device=self.net_device) 
+
+                latent,recurr=self.world_model.forward_step(obs=obs_temp,prev_latent=latent_temp,prev_recurr=recurr_temp,prev_action=action_temp,is_start=is_start_temp)   
+                action=self.actor(latent,recurr)
+
+                #add to buffer
+                for i,k in enumerate(done_indices):
+                    self.buffers[k].add(self.obs[k],self.rews[k],self.conts[k], action[i],latent[i],recurr[i],is_start_temp[i])
+
+                print(f"total_steps:{self.total_envsteps}")
+                print(f"Episode Returns: {self.epsiode_returns}, Episode steps: {self.step_counts}")
+
+                res_obs,res_rews,res_conts,res_dones,res_step_count=envs.reset(done_indices)  #reset done enivroments
+                for i in done_indices:
+                    self.obs[i],self.rews[i],self.conts[i],self.dones[i],self.is_start[i]= res_obs[i],res_rews[i],res_conts[i],res_dones[i],1.0
+                    self.epsiode_returns[i]=0.0
+                    self.step_counts[i]=0
+        
+            latent,recurr=self.world_model.forward_step(obs=self.obs,prev_latent=self.prev_latent,prev_recurr=self.prev_recurr,
+                                                        prev_action=self.prev_action,is_start=self.is_start)
+            
+            action=self.act_env(latent,recurr,random)
+            action_cpu=action.cpu()
+            action_np=list(action_cpu)
+
+            next_obs,next_rews,next_conts,next_dones,steps=envs.step(action_np)    
+            for buf, o, r, con, acts,lats,recs,start in zip(self.buffers,self.obs,self.rews,self.conts,action,latent,recurr,self.is_start):
+                buf.add(o,r,con,acts,lats,recs,start)
+
+            self.obs,self.rews,self.conts,self.dones=next_obs,next_rews,next_conts,next_dones
+            self.prev_latent,self.prev_recurr,self.prev_action=latent,recurr,action
+            self.is_start=torch.zeros((self.num_envs,1),device=self.net_device)  
+
+            self.step_counts+=np.array(steps)
+            self.epsiode_returns+=np.array(self.rews)
+
+            steps_taken+=sum(steps)
+            self.total_envsteps+=sum(steps)
+
+    @torch.inference_mode()
+    def evaluate(self,envs):
+        frames=[] #comment out frames if not saving videos
+        epsiode_return=np.zeros(self.eval_envs,dtype=np.float32)
+        steps_eval=np.zeros(self.eval_envs,dtype=np.float32)
+        obs,rews,conts,dones,step_counts=envs.reset()
+
+        is_start=torch.ones((self.num_envs,1),device=self.net_device)
+        prev_recurr=torch.zeros((self.eval_envs,self.recurrent_shape),dtype=torch.float32, device=self.net_device)
+        prev_latent=torch.zeros((self.eval_envs,self.latent_shape),dtype=torch.float32, device=self.net_device)
+        prev_action=torch.zeros((self.eval_envs,*self.action_shape),dtype=torch.float32, device=self.net_device)
+
+        while True:
+
+            frame=obs[0]["images"]
+            frames.append(frame.copy())
+
+            if all(dones):
+                break
+
+            latent,recurr=self.world_model.forward_greedy(obs=obs,prev_latent=prev_latent,prev_recurr=prev_recurr,
+                                                        prev_action=prev_action,is_start=is_start)
+            
+            action=self.act_greedy(latent,recurr)
+            action_cpu=action.cpu()
+            action_np=list(action_cpu)
+
+            obs,rews,conts,dones,steps=envs.step(action_np) 
+            prev_latent,prev_recurr,prev_action=latent,recurr,action
+
+            epsiode_return+=np.array(rews)
+            steps_eval+=np.array(steps)
+            is_start=torch.zeros((self.num_envs,1),device=self.net_device)
+            
+        self.eval_metrics["Env Steps"].append(self.total_envsteps)
+        self.eval_metrics["Mean Return"].append(epsiode_return.mean())
+        self.eval_metrics["Std Return"].append(epsiode_return.std())
+
+        print(f"Steps Eval:{steps_eval}")
+        print(f"Episode_return: {epsiode_return.mean()}, Episode_std: {epsiode_return.std()}, total env_steps: {self.total_envsteps}")
+
+        frames=np.stack(frames).transpose(0, 2, 3, 1)
+        frames=list(frames)
+        return frames
+    
+    def world_rollout(self,batch,idxs):
+        full_states, fresh_latents, fresh_recurrs, prior_logits, posterior_logits=self.world_model.train_rollout(batch)
+        full_states_BT=full_states.reshape(self.batch_size*self.batch_length,-1)
+
+        CNN_decoder_loss=self.world_model.CNN_decoder_loss(batch['images'],full_states_BT)
+        MLP_decoder_loss=self.world_model.MLP_decoder_loss(batch['vectors'],full_states_BT)
+
+        recon_loss=CNN_decoder_loss+MLP_decoder_loss
+        
+        
+        dyn_loss,rep_loss=self.world_model.kl_loss(prior_logits,posterior_logits)
+
+
+        reward_loss=self.world_model.reward_loss(batch['rewards'],full_states)
+        
+
+        continue_loss=self.world_model.continue_loss(batch['continues'],full_states_BT)
+
+        world_loss=dyn_loss + 0.1*rep_loss + recon_loss + reward_loss +continue_loss
+
+
+        fresh_batch={'recurrent':fresh_recurrs.detach(),
+                     'latents': fresh_latents.detach(),
+                     'actions': batch['actions'],
+                     'rewards': batch['rewards'],
+                     'continues': batch['continues'],
+                     'is_start': batch['is_start']
+                     } 
+        metrics= {
+                    "grad_steps": self.total_gradients,
+                    "recon_loss": recon_loss,
+                    "rew_loss": reward_loss,
+                    "cont_loss": continue_loss,
+                    "dyn_loss": dyn_loss,
+                    "rep_loss": rep_loss,
+                }
+
+        self.world_optimizer.zero_grad()
+        world_loss.backward()
+        #torch.nn.utils.clip_grad_norm_(self.world_model.parameters(), max_norm=1000.0)
+        self.world_optimizer.step()
+        self.world_optimizer.zero_grad()
+        
+
+        
+
+        self.write_back_states(fresh_recurrs.detach().cpu(),fresh_latents.detach().cpu(),idxs)
+        self.update_world_metrics(metrics)
+
+        return fresh_batch
+
+    
+    def update_world_metrics(self,metrics):
+
+        self.world_metrics["Grad steps"].append(self.total_gradients)
+        self.world_metrics['Recon loss'].append((metrics['recon_loss']/100).detach().cpu().item())  #divided by a 100
+        self.world_metrics['Rew loss'].append(metrics['rew_loss'].detach().cpu().item())
+        self.world_metrics['Cont loss'].append(metrics['cont_loss'].detach().cpu().item())
+        self.world_metrics['Dyn loss'].append(metrics['dyn_loss'].detach().cpu().item())
+        self.world_metrics['Rep loss'].append(metrics['rep_loss'].detach().cpu().item())
+
+    @torch.compile
+    def imagine_traj(self,latents,recurrs,H):
+        
+        # Lists to collect per-step outputs
+        
+
+        lprob_list=[]
+        entropy_list=[]
+        full_state_list = []
+        
+        
+
+        full_state_list.append(torch.cat((recurrs,latents),dim=-1))
+        prev_latent = latents
+        prev_recurr = recurrs
+
+        
+
+        for t in range(H):
+            act_env,lprob,entropy=self.act_learner(prev_latent.detach(),prev_recurr.detach())
+            rec=self.world_model.rnn(prev_recurr,prev_latent,act_env)
+            latent,_=self.world_model.prior_nn(rec)
+            prev_latent,prev_recurr=latent,rec
+            full_state_list.append(torch.cat((rec,latent),dim=-1))
+            lprob_list.append(lprob)
+            entropy_list.append(entropy)
+
+        act_env,lprob,entropy=self.act_learner(prev_latent.detach(),prev_recurr.detach())  #calculate action for last step
+        lprob_list.append(lprob)
+        entropy_list.append(entropy)
+
+        # Stack into tensors: [B, H, …]
+        full_states= torch.stack(full_state_list, dim=1).detach()
+        act_lprob= (torch.stack(lprob_list, dim=1)).sum(-1,keepdim=True)
+        act_entropy=(torch.stack(entropy_list,dim=1)).sum(-1,keepdim=True)
+
+        return full_states, act_lprob, act_entropy
+    
+    def behaviour_training(self,batch):
+        H=self.cfg.imag_length
+        B=self.cfg.batch_size
+        T=self.cfg.batch_length
+        recurr,latents=batch['recurrent'],batch['latents']
+       
+        recurr_flat=recurr.reshape(B*T,-1)
+        latents_flat=latents.reshape(B*T,-1)
+
+
+        full_state,act_lprob,act_entropy=self.imagine_traj(latents_flat,recurr_flat,H)   
+        imag_val,imag_val_logits=self.critic(full_state)
+
+        
+        with torch.no_grad():
+            imag_rew,_=self.world_model.reward_nn(full_state)
+            imag_cont=self.world_model.Continue_nn.imagination(full_state)
+            target_val,_=self.target_critic(full_state)
+            lamda_val=L.lamda_return(imag_rew,imag_val.detach(),imag_cont)  
+            offset,scale=self.Perc_Normalizer(lamda_val.squeeze(-1),update=True)
+            raw_adv = ((lamda_val-target_val)/scale).detach() 
+            th_lamda,th_target_val=L.twohot(lamda_val),L.twohot(target_val)
+    
+
+
+        entropy_loss=(3e-4*act_entropy).mean()
+        lprob_loss=(raw_adv*act_lprob).mean()  
+
+        actor_loss=-(lprob_loss+entropy_loss)
+
+        self.actor_optimizer.zero_grad()
+        actor_loss.backward()
+        self.actor_optimizer.step()
+        
+
+        critic_loss=(L.twohot_loss(th_lamda[:,:-1].detach(),imag_val_logits[:,:-1]) + L.twohot_loss(th_target_val[:,:-1].detach(),imag_val_logits[:,:-1]))
+        
+        self.critic_optimizer.zero_grad()
+        critic_loss.backward()
+        self.critic_optimizer.step()
+
+        self.soft_update()
+
+        self.behaviour_metrics["Grad steps"].append(self.total_gradients)
+        self.behaviour_metrics['Critic loss'].append(critic_loss.detach().cpu().item())
+        self.behaviour_metrics['Actor loss'].append(actor_loss.detach().cpu().item())
+        self.behaviour_metrics["log_prob_loss"].append(act_lprob.mean().detach().cpu().item())
+        self.behaviour_metrics["entropy_loss"].append(act_entropy.mean().detach().cpu().item())
+        self.behaviour_metrics["Advantage_mean"].append(raw_adv.mean().detach().cpu().item())
+
+
+        self.total_gradients+=1
+
+
+        #self.debug_world_model_grad(self.world_model)
+
+    @torch.no_grad()
+    def soft_update(self, tau=0.02):
+        for p_t, p in zip(self.target_critic.parameters(), self.critic.parameters()):
+            p_t.copy_(tau * p + (1 - tau) * p_t)
+
+    def _checkpoint_modules(self):
+        wm = self.world_model
+        modules = {
+            "world.prior_nn": wm.prior_nn,
+            "world.posterior_nn": wm.posterior_nn,
+            "world.rnn": wm.rnn,
+            "world.reward_nn": wm.reward_nn,
+            "world.continue_nn": wm.Continue_nn,
+            "actor": self.actor,
+            "critic": self.critic,
+            "target_critic": self.target_critic,
+            "perc_normalizer": self.Perc_Normalizer,
+        }
+        for name in ("CNNencoder", "CNNdecoder", "MLPencoder", "MLPdecoder"):
+            if hasattr(wm, name):
+                modules[f"world.{name}"] = getattr(wm, name)
+        return modules
+    
+    def save_checkpoint(self, path=None, include_optimizers=True, extra_info=None):
+        if path is None:
+            folder = os.getcwd()
+            filename = f"checkpoint_step_{self.total_envsteps}.pt"
+            path = os.path.join(folder, filename)
+        
+        checkpoint = {
+            "models": {name: module.state_dict() for name, module in self._checkpoint_modules().items()},
+            "counters": {
+                "total_envsteps": torch.tensor(self.total_envsteps, dtype=torch.int32),
+                "total_gradients": torch.tensor(self.total_gradients, dtype=torch.int32),
+            },
+            "metrics": {
+                "eval": copy.deepcopy(self.eval_metrics),
+                "world": copy.deepcopy(self.world_metrics),
+                "behaviour": copy.deepcopy(self.behaviour_metrics),
+            },
+        }
+        if include_optimizers:
+            checkpoint["optimizers"] = {
+                "worldmodel": self.world_optimizer.state_dict(),
+                "actor": self.actor_optimizer.state_dict(),
+                "critic": self.critic_optimizer.state_dict(),
+            }
+        if extra_info is not None:
+            checkpoint["extra"] = extra_info
+        torch.save(checkpoint, path)
+
+        metrics_path = path.replace(".pt", "_metrics.pkl")
+
+        external_metrics = {
+            "eval": copy.deepcopy(self.eval_metrics),
+            "world": copy.deepcopy(self.world_metrics),
+            "behaviour": copy.deepcopy(self.behaviour_metrics),
+        }
+
+        with open(metrics_path, "wb") as f:
+            pickle.dump(external_metrics, f)
+
+
+    def load_checkpoint(self, path, load_optimizers=True, map_location=None, strict=True):
+        checkpoint = torch.load(path, map_location=map_location or self.net_device)
+        modules = self._checkpoint_modules()
+        for name, state in checkpoint.get("models", {}).items():
+            if name in modules:
+                modules[name].load_state_dict(state, strict=strict)
+        if load_optimizers and "optimizers" in checkpoint:
+            self.world_optimizer.load_state_dict(checkpoint["optimizers"]["worldmodel"])
+            self.actor_optimizer.load_state_dict(checkpoint["optimizers"]["actor"])
+            self.critic_optimizer.load_state_dict(checkpoint["optimizers"]["critic"])
+        counters = checkpoint.get("counters", {})
+        self.total_envsteps = int(counters.get("total_envsteps", self.total_envsteps))
+        self.total_gradients = int(counters.get("total_gradients", self.total_gradients))
+        metrics = checkpoint.get("metrics")
+        if metrics is not None:
+            self.eval_metrics = metrics.get("eval", self.eval_metrics)
+            self.world_metrics = metrics.get("world", self.world_metrics)
+            self.behaviour_metrics = metrics.get("behaviour", self.behaviour_metrics)
+        print("Loaded from checkpoint")
+
+    def initalize_env(self,envs):
+        #initalize parameters for enviroment sampling
+        self.obs,self.rews,self.conts,self.dones,self.step_counts=envs.reset()
+        self.prev_recurr=torch.zeros((self.num_envs,self.recurrent_shape),dtype=torch.float32, device=self.net_device)
+        self.prev_latent=torch.zeros((self.num_envs,self.latent_shape),dtype=torch.float32, device=self.net_device)
+        self.prev_action=torch.zeros((self.num_envs,*self.action_shape),dtype=torch.float32, device=self.net_device)
+        self.step_counts,self.epsiode_returns=np.zeros(self.num_envs,dtype=np.float32),np.zeros(self.num_envs,dtype=np.float32)
+        self.is_start=torch.ones((self.num_envs,1),device=self.net_device)
+
+
+
+    def act_env(self,stoc,deter,random):
+        return self.actor(stoc,deter,mode="env",greedy=False)
+        
+    def act_greedy(self,stoc,deter):
+        return self.actor(stoc,deter,mode="env",greedy=True)
+    
+    def act_learner(self,stoc,deter):
+        action_env,act_sampled,distrib=self.actor(stoc,deter,mode="train",greedy=False)
+        return action_env,act_sampled,distrib    
+
+    def sample_buffers(self):   
+        B_total=self.batch_size
+        B=B_total//self.num_envs   
+        T=self.batch_length
+        samples,idxs=zip(*[buffer.sample_OQ(B,T) for buffer in self.buffers])
+        batch={}
+        for key in samples[0].keys():
+            if samples[0][key] is None:
+                batch[key]=None
+            else:
+                batch[key]=torch.cat([sample[key] for sample in samples],dim=0) 
+        return batch, list(idxs)
+    
+    def write_back_states(self,fresh_recurr,fresh_latents,idxs):
+        B=self.cfg.batch_size//self.num_envs
+        n=0
+        for buffers,idx in zip(self.buffers,idxs):
+            idx=idx
+            buffers.latents[idx] = fresh_latents[n:n+B]
+            buffers.recurr[idx] = fresh_recurr[n:n+B]
+            n+=B
+    def debug_world_model_grad(self,world_model):
+        leaking = []
+        for name, p in world_model.named_parameters():
+            if p.grad is not None and p.grad.abs().sum() > 0:
+                leaking.append(name)
+        if leaking:
+            print("\n GRADIENT LEAK INTO WORLD MODEL!")
+            for n in leaking:
+                print("  -", n)
+        else:
+            print("\nNo world model gradients. Detach is correct.")

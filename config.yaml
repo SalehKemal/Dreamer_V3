@@ -1,0 +1,28 @@
+num_envs: 4
+action_repeat: 2
+eval_envs: 4
+eval_every: 10500
+log_every: 10
+Replay_Ratio: 512
+buffer_capacity: 400000
+
+batch_size: 16
+batch_length: 64
+imag_length: 15
+
+image_shape: [64, 64]
+latents: 32
+units: 256 
+
+cnn: {chanl_mult: [2,3,4,4],kernel: 4,stride: 2,padding: 1, activation: SiLU}
+mlp: {layers: 3, activation: SiLU}
+prior: { activation: SiLU, layers: 1, uniform_mix: 0.01}
+posterior: {activation: SiLU, layers: 1, uniform_mix: 0.01}
+gru: {blocks: 8, activation: SiLU}
+reward: {bins: 255, activation: SiLU}
+Continue: {activation: SiLU}
+actor: {layers: 3 , min_std: 0.1, max_std: 1, uniform_mix: 0.01, activation: SiLU }
+critic: {layers: 3, bins: 255, activation: SiLU}
+
+
+    
