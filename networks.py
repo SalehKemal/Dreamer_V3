@@ -15,6 +15,10 @@ import loss as loss
 from box import Box
 import yaml
 
+# torch.distributions validates its arguments by default (e.g. `scale>0`, `probs on simplex`),
+# and every check is a GPU->CPU sync. The networks below produce valid parameters by construction.
+torch.distributions.Distribution.set_default_validate_args(False)
+
 
 def symlog(x):
     sgn=torch.sign(x)
@@ -26,16 +30,25 @@ def symexp(x):
     value=sgn*((torch.exp(x*sgn)-1))
     return value
 
+_BINS_CACHE={}
+def get_bins(bins,device):
+    # symexp(linspace(-20,20,bins)) in float32 (as in the JAX code), built once per device instead of every call
+    key=(bins,str(device))
+    if key not in _BINS_CACHE:
+        _BINS_CACHE[key]=symexp(torch.linspace(-20,20,bins,dtype=torch.float64)).float().to(device)
+    return _BINS_CACHE[key]
+
 def bin_sum(x,bins):
     #assumes bins are odd(symmetric around 0)
-    B=torch.linspace(-20,20,bins,device=x.device,dtype=torch.float64)
-    B=symexp(B)
+    B=get_bins(bins,x.device)
     mid=(bins-1)//2
     p1,p2,p3=x[..., :mid], x[...,mid:mid+1], x[...,mid+1:]
     b1,b2,b3=B[:mid], B[mid:mid+1], B[mid+1:]
    
     
-    wavg=(p1*b1).sum(-1,keepdim=True)+ p2*b2 +(p3*b3).sum(-1,keepdim=True)
+    # pair each negative bin with its mirrored positive bin before summing (as in the JAX TwoHot.pred),
+    # so a symmetric distribution gives exactly 0 in float32
+    wavg=p2*b2 +((p1*b1).flip(-1)+p3*b3).sum(-1,keepdim=True)
     wavg=wavg.to(x.dtype)
     return wavg
 
@@ -71,10 +84,11 @@ class RMSNorm(nn.Module):
         self.scale = nn.Parameter(torch.ones(dim))  # learnable weight
 
     def forward(self, x):
-        # rms over last dimension
-        rms = x.norm(dim=-1, keepdim=True) / (x.shape[-1] ** 0.5)
-        x_normed = x / (rms + self.eps)
-        return self.scale * x_normed
+        # rms over last dimension (computed in float32, like the JAX Norm, so it is safe under bf16 autocast)
+        y = x.float()
+        rms = y.norm(dim=-1, keepdim=True) / (y.shape[-1] ** 0.5)
+        x_normed = y / (rms + self.eps)
+        return (self.scale * x_normed).to(x.dtype)
     
 
 
@@ -149,7 +163,7 @@ class CNNDecoder(nn.Module):
         state_proj=self.proj_states(full_state)  #[B*T,C0*H0*W0]
         state_proj=state_proj.reshape(-1,*self.input_shape)# decode spatially
         x=self.deconv(state_proj)
-        x=torch.sigmoid(x)
+        x=torch.sigmoid(x.float())
         return x
     
 class MLPEncoder(nn.Module):
@@ -177,6 +191,22 @@ class MLPDecoder(nn.Module):
         return out
 
 
+def unimix_logits(logits,latents,classes,uniform_mix):
+    # softmax -> mix with uniform -> back to (normalized) logits. Same as probs_to_logits((1-a)*softmax + a/K).
+    prob=logits.float().view(-1,latents,classes).softmax(-1)
+    prob=(1-uniform_mix)*prob + uniform_mix/classes
+    eps=torch.finfo(prob.dtype).eps
+    return torch.log(prob.clamp(min=eps,max=1-eps))
+
+def onehot_st_sample(logits_unif):
+    # Exact equivalent of Independent(OneHotCategoricalStraightThrough(logits),1).rsample():
+    # multinomial sample -> one-hot, plus straight-through gradient (probs - sg(probs)).
+    probs=logits_unif.softmax(-1)
+    C=probs.shape[-1]
+    idx=torch.multinomial(probs.reshape(-1,C),1,True)
+    onehot=F.one_hot(idx.view(probs.shape[:-1]),C).to(probs.dtype)
+    return onehot+(probs-probs.detach())
+
 class Prior_nn(nn.Module):
     " Given det state, determine the stochiastic state zt"
 
@@ -197,14 +227,9 @@ class Prior_nn(nn.Module):
         pred=self.predictor(x)
         logits=self.representation(pred) # ouput of mlp
 
-        prob=(logits.view(-1,self.latents,self.latent_classes)).softmax(-1) # probs using softmax across classes
-        uniform=torch.ones_like(prob,device=prob.device)/self.latent_classes
-        prob_unif_mix=(1-self.uniform_mix)*prob + self.uniform_mix*uniform
-        logits_unif=probs_to_logits(prob_unif_mix)
+        logits_unif=unimix_logits(logits,self.latents,self.latent_classes,self.uniform_mix)
+        sample=onehot_st_sample(logits_unif)
 
-        distrib=Independent(OneHotCategoricalStraightThrough(logits=logits_unif),1)
-        sample=distrib.rsample()
-        
         latent=sample.reshape(-1,self.latent_size)
         return latent, logits_unif  #flatten latent and return stoc,logits
               
@@ -228,13 +253,8 @@ class Posterior_nn(nn.Module):
         pred=self.predictor(x)
         logits=self.representation(pred) 
 
-        prob=(logits.view(-1,self.latents,self.latent_classes)).softmax(-1) # probs using softmax across classes
-        uniform=torch.ones_like(prob,device=prob.device)/self.latent_classes
-        prob_unif_mix=(1-self.uniform_mix)*prob + self.uniform_mix*uniform
-        
-        logits_unif=probs_to_logits(prob_unif_mix)
-        distrib=Independent(OneHotCategoricalStraightThrough(logits=logits_unif),1)
-        sample=distrib.rsample()
+        logits_unif=unimix_logits(logits,self.latents,self.latent_classes,self.uniform_mix)
+        sample=onehot_st_sample(logits_unif)
 
         latent=sample.reshape(-1,self.latent_size)
         return latent, logits_unif  #flatten latent and return (latent,logits)
@@ -243,16 +263,12 @@ class Posterior_nn(nn.Module):
         pred=self.predictor(x)
         logits=self.representation(pred)
 
-        prob=(logits.view(-1,self.latents,self.latent_classes)).softmax(-1) # probs using softmax across classes
-        prob_unif_mix=(1-self.uniform_mix)*prob + self.uniform_mix*(1.0/self.latent_classes)
-        
-        logits_unif=probs_to_logits(prob_unif_mix)
-        distrib=Independent(OneHotCategoricalStraightThrough(logits=logits_unif),1)
-        latent=distrib.mode
+        logits_unif=unimix_logits(logits,self.latents,self.latent_classes,self.uniform_mix)
+        latent=F.one_hot(logits_unif.argmax(-1),self.latent_classes).float()  # mode
         latent=latent.reshape(-1,self.latent_size)
         return latent
     def inital_state(self,B):
-        return torch.zeros(B,self.latent_size,device='cuda')
+        return torch.zeros(B,self.latent_size,device=self.representation.weight.device)
 
 class rnn(nn.Module):
     def __init__(self,action_shape,cfg):
@@ -268,12 +284,33 @@ class rnn(nn.Module):
         self.latent_shape=cfg.latents*(cfg.units//16)
         self.input_size=self.latent_shape+self.action_shape
         #procces action and stoch
-        self.mix=nn.Linear(self.input_size+self.recurr_units,3*self.recurr_units,bias=False).apply(weight_init)
+        # The concat width (2048+512+action_dim) is not a multiple of 8, which makes cuBLAS fall back to
+        # slow non-tensor-core GEMMs. We zero-pad the input (and the weight's input columns) to a multiple
+        # of 8. The padded columns always multiply zeros, so the math (and the init) are unchanged.
+        true_in=self.input_size+self.recurr_units
+        self.in_pad=(-true_in)%8
+        mix=nn.Linear(true_in,3*self.recurr_units,bias=False).apply(weight_init)
+        # skip_init: don't run nn.Linear's default init (it would consume RNG and shift every later init)
+        self.mix=torch.nn.utils.skip_init(nn.Linear,true_in+self.in_pad,3*self.recurr_units,bias=False)
+        with torch.no_grad():
+            self.mix.weight.zero_()
+            self.mix.weight[:,:true_in].copy_(mix.weight)
         self.norm=RMSNorm(3*self.recurr_units)
+        self._register_load_state_dict_pre_hook(self._pad_old_checkpoint)
+
+    def _pad_old_checkpoint(self,state_dict,prefix,*args):
+        # checkpoints saved before the padding have an un-padded mix weight
+        k=prefix+"mix.weight"
+        w=state_dict.get(k)
+        if w is not None and w.shape[1]+self.in_pad==self.mix.weight.shape[1]:
+            state_dict[k]=F.pad(w,(0,self.in_pad))
+
     def forward(self,det_state,stoc_state,action):
         z=torch.cat((det_state,stoc_state,action),dim=-1)
+        if self.in_pad:
+            z=F.pad(z,(0,self.in_pad))
         g=self.mix(z)
-        parts=self.norm(g)
+        parts=self.norm(g).float()
 
         r,c,u=torch.chunk(parts,3,dim=-1)
         r=torch.sigmoid(r)
@@ -300,7 +337,7 @@ class Reward_mlp(nn.Module):
         nn.init.zeros_(self.head.bias)
         self.model=nn.Sequential(nn.Linear(input_size,units).apply(weight_init),RMSNorm(units,eps=1e-3),activ_map[cfg.reward.activation],self.head)
     def forward(self,full_state):
-        x_logits=self.model(full_state)
+        x_logits=self.model(full_state).float()
         x=torch.softmax(x_logits,dim=-1)
         r=bin_sum(x,self.bins)
         return r , x_logits
@@ -314,12 +351,12 @@ class Continue_mlp(nn.Module):
         units=cfg.units
         self.model=nn.Sequential(nn.Linear(input_size,units).apply(weight_init),RMSNorm(units,eps=1e-3),activ_map[cfg.Continue.activation],nn.Linear(units,1).apply(weight_init))
     def forward(self,full_state):
-        cont_logit=self.model(full_state)
+        cont_logit=self.model(full_state).float()
         cont=torch.sigmoid(cont_logit)
         return cont,cont_logit    
        
     def imagination(self,full_state):
-        cont_logit=self.model(full_state)
+        cont_logit=self.model(full_state).float()
         cont=torch.sigmoid(cont_logit)
         mask=(cont>0.5).float()
         return mask
@@ -356,10 +393,28 @@ class actor(nn.Module):
         else:
             self.out=nn.Linear(cfg.units,discrete_space).apply(weight_init) 
 
+    def dist(self, stoc, deter):
+        x=torch.cat((stoc,deter),dim=-1)
+        out=self.out(self.model(x)).float()
+        if self.continuous:
+            mean,rawstd=out.chunk(2,dim=-1)
+            std=self.min_std+(self.max_std-self.min_std)*torch.sigmoid(rawstd+2.0)
+            return Normal(torch.tanh(mean),std), mean
+        prob=torch.softmax(out,dim=-1)
+        prob_unif_mix=(1-self.unif_mix)*prob + self.unif_mix/self.discrete_space
+        return Categorical(probs=prob_unif_mix), prob_unif_mix
+
+    def log_prob_entropy(self, stoc, deter, actions):
+        # log pi(a|s) and entropy, with the same shapes as forward(mode="train") returns
+        dist,_=self.dist(stoc,deter)
+        if self.continuous:
+            return dist.log_prob(actions), dist.entropy()
+        return dist.log_prob(actions).unsqueeze(-1), dist.entropy().unsqueeze(-1)
+
     def forward(self, stoc, deter,mode="env",greedy=False):
         x=torch.cat((stoc,deter),dim=-1)
         pre=self.model(x)
-        out=self.out(pre)
+        out=self.out(pre).float()
         if self.continuous:
             mean,rawstd=out.chunk(2,dim=-1)
             std=self.min_std+(self.max_std-self.min_std)*torch.sigmoid(rawstd+2.0)
@@ -411,7 +466,7 @@ class critic(nn.Module):
         self.model=nn.Sequential(self.model_0,self.head)
 
     def forward(self,x):
-        x_logits=self.model(x)
+        x_logits=self.model(x).float()
         x=torch.softmax(x_logits,dim=-1)
         r=bin_sum(x,self.bins)
         return r , x_logits
@@ -459,6 +514,6 @@ class ChannelLayerNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):  # x: [B, C, H, W]
-        mean = x.mean(dim=(2, 3), keepdim=True)
-        var = x.var(dim=(2, 3), unbiased=False, keepdim=True)
-        return self.weight * (x - mean) / torch.sqrt(var + self.eps) + self.bias
+        y = x.float()
+        var, mean = torch.var_mean(y, dim=(2, 3), unbiased=False, keepdim=True)  # one pass instead of two
+        return (self.weight * (y - mean) * torch.rsqrt(var + self.eps) + self.bias).to(x.dtype)

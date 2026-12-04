@@ -23,15 +23,17 @@ from box import Box as AttrDict
 import yaml
 import imageio.v2 as imageio
 
-def set_seed(seed: int=24):
+def set_seed(seed: int=24, deterministic: bool=True):
     os.environ['PYTHONHASHSEED']=str(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.deterministic=True
-        torch.backends.cudnn.benchmark=False
+        # deterministic=True forces slow cuDNN conv algorithms; benchmark=True lets cuDNN pick
+        # the fastest ones for our fixed shapes (results then differ in the last bits run to run).
+        torch.backends.cudnn.deterministic=deterministic
+        torch.backends.cudnn.benchmark=not deterministic
         
 def load_cfg(config_path="config.yaml"):
     with open(config_path,"r") as f:
@@ -348,21 +350,34 @@ class ReplayBuffer:
         
         return samples, idxs
     
-    def sample_OQ(self, batch_size, batch_length,device="cuda"):
+    def fields(self):
+        # name -> storage tensor, using the batch dictionary key names
+        f={}
+        if self.obs_type!=0:
+            f["images"]=self.images
+        if self.obs_type!=1:
+            f["vectors"]=self.vectors
+        f.update(actions=self.actions,rewards=self.rewards,continues=self.continues,
+                 latents=self.latents,recurrent=self.recurr,is_start=self.is_start)
+        return f
+
+    def sample_OQ_idxs(self, batch_size, batch_length):
+        # indices only ([B,T]); data is gathered by the agent into pinned staging buffers
         self.max_idx=self.capacity if self.full else self.idx
         valid_max=self.max_idx-batch_length+1
 
         N=max(batch_size//5,1)
         #Online Que samples
         OQ_idx=self.online_queue(batch_length,N)
-        #print("buff idx",self.max_idx)
-        #print(f"from OQ: {OQ_idx}") if len(OQ_idx)>0 else print("not OQ")
         #uniform samples from buffer
         start_idxs=torch.randint(0,valid_max,(batch_size-len(OQ_idx),1)) #[B,1]
         start_idxs=torch.cat((start_idxs,OQ_idx),dim=0)
-        #print(f"total idxs: {start_idxs}")
         time_idx=torch.arange(batch_length).unsqueeze(0)  # time index is tensor([0,1,2,....T]), shape:  [1,T]
         idxs=(start_idxs+time_idx)%self.capacity # shape: [B,T]. torch broadcast columns of start T time and rows of time B times to add
+        return idxs
+
+    def sample_OQ(self, batch_size, batch_length,device="cuda"):
+        idxs=self.sample_OQ_idxs(batch_size,batch_length)
 
         #print("idxs",start_idxs.reshape(1,-1))
         samp_imgs=None
@@ -410,4 +425,4 @@ class ReplayBuffer:
         perm_idx=torch.randperm(len(starts))
         chosen_idx=perm_idx[:N]  #select first four indicies
 
-        return starts[chosen_idx].unsqueeze(1)
+        return starts[chosen_idx].unsqueeze(1)

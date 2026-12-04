@@ -43,16 +43,14 @@ def twohot(k,B_size=255):
 
     if k.shape[-1]==1:
         k=k.squeeze(-1)
-    tensor=torch.linspace(-20,20,B_size,device=device, dtype=dtype)
-    bins=N.symexp(tensor)  #symetrically spaced bins
+    k=k.float()
+    bins=N.get_bins(B_size,device)  #symetrically spaced bins (cached)
 
     mask= bins<=k.unsqueeze(-1) #boolean mask to find lower idx. 
     idx1=mask.sum(dim=-1)-1    # count how many bins are smaller than k and use as idx. subtract 1 since 0 idx
     idx1=idx1.clamp(min=0,max=B_size-2)  
     idx2=idx1+1 
     
-    expand_bins = bins.expand(*k.shape, bins.shape[0])  # expand bins across batch and time 
-
     bin_low = bins[idx1]  #use gather to index and get bins
     bin_high= bins[idx2]
     
@@ -62,7 +60,7 @@ def twohot(k,B_size=255):
     w_low=1.0-w_high
     
     
-    two_hot_vec = torch.zeros((*k.shape, B_size), device=k.device,dtype=dtype)
+    two_hot_vec = torch.zeros((*k.shape, B_size), device=k.device,dtype=k.dtype)
     two_hot_vec.scatter_(-1, idx1.unsqueeze(-1), w_low.unsqueeze(-1))
     two_hot_vec.scatter_(-1, idx2.unsqueeze(-1), w_high.unsqueeze(-1))
     
@@ -141,7 +139,7 @@ class percentileNormalizer(torch.nn.Module):
 
     def __init__(self,rate=0.01,perc_lo=5, perc_hi=95,lim=1,debias=True):
         super().__init__()
-        self.rate = torch.tensor(rate)
+        self.register_buffer("rate",torch.tensor(rate),persistent=False)  # on the same device as lo/hi
         self.perc_lo=perc_lo
         self.perc_hi=perc_hi
         self.lim=lim
@@ -158,8 +156,8 @@ class percentileNormalizer(torch.nn.Module):
         #update statistics with new batch 
         x=x.flatten().float()
 
-        lo_new=torch.quantile(x,self.perc_lo/100.0)
-        hi_new=torch.quantile(x,self.perc_hi/100.0)
+        q=torch.tensor([self.perc_lo/100.0,self.perc_hi/100.0],device=x.device)
+        lo_new,hi_new=torch.quantile(x,q)  # one sort instead of two
 
         #print(f"lo {lo_new},  hi{hi_new}")
         #EMA update
@@ -266,4 +264,4 @@ def plot_evaluate_metrics(storage,save_dir="plots"):
         plt.grid()
         
         plt.savefig(os.path.join(save_dir, "Eval_metrics.png"))
-        plt.close()
+        plt.close()

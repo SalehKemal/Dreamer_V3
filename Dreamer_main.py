@@ -1,6 +1,6 @@
 
 import os
-os.environ["MUJOCO_GL"] = "glfw"
+os.environ.setdefault("MUJOCO_GL", "egl")  # headless + safe to fork workers; run.sh also sets egl
 os.environ.pop("PYOPENGL_PLATFORM", None)
 os.environ.pop("MJLIB_GL", None)
 os.environ.pop("TORCH_LOGS", None)
@@ -136,9 +136,9 @@ def main(config,agent,vec_env,steps_size, steps_to_train, train_split, eval_inte
     vec_env.close() #close enviroments
 
 if __name__=="__main__":
-    U.set_seed()
     config_path="config.yaml"
     cfg = U.load_cfg(config_path)
+    U.set_seed(deterministic=cfg.get("deterministic",False))
     agent=create_agent(cfg)
     vec_env=E.build_envs(agent,cfg.num_envs,seed=False)
 
@@ -155,4 +155,4 @@ if __name__=="__main__":
 """
 _,seconds=timed(lambda: train_agent(agent))
                 print(f"train_agent took {seconds:.3f}s")
-"""
+"""

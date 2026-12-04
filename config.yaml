@@ -2,7 +2,9 @@ num_envs: 4
 action_repeat: 2
 eval_envs: 4
 eval_every: 10500
-log_every: 10
+log_every: 10        # grad steps between moving loss metrics GPU->CPU (one sync each time)
+precision: bf16      # bf16 (autocast, like JAX DreamerV3's default compute dtype) or fp32
+deterministic: false # true = deterministic cuDNN (bit-reproducible, slower convolutions)
 Replay_Ratio: 512
 buffer_capacity: 400000
 

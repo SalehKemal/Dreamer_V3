@@ -1,6 +1,7 @@
 import os
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import networks as N
 import numpy as np
 from torch.distributions.utils import probs_to_logits
@@ -20,6 +21,7 @@ class World_model(nn.Module):
         self.batch_length=self.cfg.batch_length
         self.num_envs=self.cfg.num_envs
         self.net_device=torch.device("cuda")
+        self.use_bf16=self.cfg.get("precision","bf16")=="bf16"  # JAX DreamerV3 computes in bfloat16 by default
 
 
         #define networks
@@ -51,8 +53,9 @@ class World_model(nn.Module):
         #shape [B,D]
         
         embedded=self.encode_obs(obs)
-        init_recurr=self.rnn.inital_state(self.num_envs)
-        inital_latent=self.posterior_nn.inital_state(self.num_envs)
+        n=prev_action.shape[0]  # may be a subset of envs (terminal step of finished envs)
+        init_recurr=self.rnn.inital_state(n)
+        inital_latent=self.posterior_nn.inital_state(n)
         zero_action=torch.zeros_like(prev_action)
 
         prev_recurr=(1-is_start)*prev_recurr+is_start*init_recurr
@@ -66,8 +69,9 @@ class World_model(nn.Module):
     
     def forward_greedy(self,obs,prev_latent,prev_recurr,prev_action,is_start):
         embedded=self.encode_obs(obs)
-        init_recurr=self.rnn.inital_state(self.num_envs)
-        inital_latent=self.posterior_nn.inital_state(self.num_envs)
+        n=prev_action.shape[0]  # may be a subset of envs (terminal step of finished envs)
+        init_recurr=self.rnn.inital_state(n)
+        inital_latent=self.posterior_nn.inital_state(n)
         zero_action=torch.zeros_like(prev_action)
 
         prev_recurr=(1-is_start)*prev_recurr+is_start*init_recurr
@@ -78,7 +82,6 @@ class World_model(nn.Module):
         latent=self.posterior_nn.greedy(torch.cat((recurr,embedded),dim=-1))
         return latent, recurr
     
-    @torch.compile
     def train_rollout(self, batch):
         recurr,latents,actions,rewards,conts,is_start=batch['recurrent'],batch['latents'],batch['actions'],batch['rewards'],batch['continues'],batch['is_start']
         embedded=self.encode_batch(batch)
@@ -116,13 +119,12 @@ class World_model(nn.Module):
         full_state_list.append(torch.cat((prev_rec,prev_latent),dim=-1))
 
 
-        init_recurr=self.rnn.inital_state(self.batch_size)  # inital states for boundaries
+        init_recurr=self.rnn.inital_state(self.batch_size)  # inital states for boundaries (same every step)
+        inital_latent=self.posterior_nn.inital_state(self.batch_size)
 
         for t in range(1,self.batch_length):
 
-            init_recurr=self.rnn.inital_state(self.batch_size)
-            inital_latent=self.posterior_nn.inital_state(self.batch_size)
-            
+
             prev_recurr=(1-is_start[t])*prev_rec+is_start[t]*init_recurr
             prev_latent=(1-is_start[t])*prev_latent+is_start[t]*inital_latent
 
@@ -149,6 +151,23 @@ class World_model(nn.Module):
 
         return full_states, fresh_latents, fresh_recurrs, prior_logits, posterior_logits
 
+    @torch.compile
+    def compute_loss(self,batch):
+        """Rollout + all world-model losses in one compiled graph (encoder, 64-step RSSM, decoder, heads)."""
+        B,T=self.batch_size,self.batch_length
+        with torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
+            full_states, fresh_latents, fresh_recurrs, prior_logits, posterior_logits=self.train_rollout(batch)
+            full_states_BT=full_states.reshape(B*T,-1)
+            CNN_decoder_loss=self.CNN_decoder_loss(batch['images'],full_states_BT)
+            MLP_decoder_loss=self.MLP_decoder_loss(batch['vectors'],full_states_BT)
+            recon_loss=CNN_decoder_loss+MLP_decoder_loss
+            dyn_loss,rep_loss=self.kl_loss(prior_logits,posterior_logits)
+            reward_loss=self.reward_loss(batch['rewards'],full_states)
+            continue_loss=self.continue_loss(batch['continues'],full_states_BT)
+        world_loss=dyn_loss + 0.1*rep_loss + recon_loss + reward_loss +continue_loss
+        losses=torch.stack([recon_loss,reward_loss,continue_loss,dyn_loss,rep_loss]).detach()
+        return world_loss, losses, fresh_latents.detach(), fresh_recurrs.detach()
+
     def CNN_decoder_loss(self,images,full_states): #full tate is B*T flattened 
         if images is None:
             return torch.tensor(0.0,device=full_states.device)
@@ -162,19 +181,16 @@ class World_model(nn.Module):
        
     def kl_loss(self,prior_logits,posterior_logits):
         B,T,l,D=prior_logits.shape
-        prior_logits=prior_logits.reshape(B*T,l,D)
-        posterior_logits=posterior_logits.reshape(B*T,l,D)
-        prior=Independent(OneHotCategoricalStraightThrough(logits=prior_logits),1)
-        prior_sg=Independent(OneHotCategoricalStraightThrough(logits=prior_logits.detach()),1)
-
-        post=Independent(OneHotCategoricalStraightThrough(logits=posterior_logits),1)
-        post_sg=Independent(OneHotCategoricalStraightThrough(logits=posterior_logits.detach()),1)
-        
-        
-
-
-        dyn=torch.clamp(kl_divergence(post_sg,prior),min=1.0)  #[B*T,l] 
-        rep=torch.clamp(kl_divergence(post,prior_sg),min=1.0)
+        # KL(post||prior) summed over the l latents, written out directly. Identical to
+        # kl_divergence(Independent(OneHotCategorical(post),1), Independent(OneHotCategorical(prior),1))
+        # but without the boolean-mask indexing torch.distributions uses (a GPU->CPU sync).
+        logp_prior=torch.log_softmax(prior_logits.reshape(B*T,l,D).float(),-1)
+        logp_post=torch.log_softmax(posterior_logits.reshape(B*T,l,D).float(),-1)
+        p_post=logp_post.exp()
+        dyn=(p_post.detach()*(logp_post.detach()-logp_prior)).sum((-2,-1))           # sg(post) || prior
+        rep=(p_post*(logp_post-logp_prior.detach())).sum((-2,-1))                    # post || sg(prior)
+        dyn=torch.clamp(dyn,min=1.0)  #[B*T]
+        rep=torch.clamp(rep,min=1.0)
 
 
         return dyn.mean(),rep.mean()
@@ -202,14 +218,15 @@ class World_model(nn.Module):
         B,T,D=conts.shape
         target=conts.reshape(B*T,-1)
         c,cont_logits=self.Continue_nn(full_states)
-        cont_distrib=Independent(Bernoulli(logits=cont_logits),1)
-        cont_loss=-cont_distrib.log_prob(target)
+        # == -Independent(Bernoulli(logits),1).log_prob(target)
+        cont_loss=F.binary_cross_entropy_with_logits(cont_logits,target,reduction="none").sum(-1)
 
         return cont_loss.mean()
     
         
     def encode_obs(self,obs):
-        images=torch.as_tensor(np.stack([o['images'] for o in obs]), dtype=torch.float32, device=self.net_device) if obs[0]['images'] is not None else None
+        # send uint8 frames (4x fewer bytes); the encoder converts to float on the GPU
+        images=torch.from_numpy(np.stack([o['images'] for o in obs])).to(self.net_device,non_blocking=True) if obs[0]['images'] is not None else None
         vectors=torch.as_tensor(np.stack([o['vectors'] for o in obs]), dtype=torch.float32, device=self.net_device) if obs[0]['vectors'] is not None else None
 
         embedded=[]
@@ -249,4 +266,4 @@ class World_model(nn.Module):
         if len(embedded)==1:
             return embedded[0]
         
-        return torch.cat(embedded,dim=-1)
+        return torch.cat(embedded,dim=-1)

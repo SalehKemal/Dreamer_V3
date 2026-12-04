@@ -69,7 +69,11 @@ class agent_dreamer:
         self.total_envsteps=0
         self.total_gradients=0
 
-        self.compiled_world_rollout=torch.compile(self.world_rollout)
+        self.use_bf16=self.cfg.get("precision","bf16")=="bf16"
+        self.log_every=max(int(self.cfg.get("log_every",1)),1)
+        self._pending_metrics=[]   # per-step loss tensors kept on GPU, moved to CPU every log_every steps
+        self._staging=None         # pinned host buffers for batch sampling
+        self._staging_event=None
         self.eval_metrics={
             "Env Steps":[],
             "Mean Return":[],
@@ -148,12 +152,13 @@ class agent_dreamer:
 
     @torch.inference_mode()
     def evaluate(self,envs):
+        self.flush_metrics()
         frames=[] #comment out frames if not saving videos
         epsiode_return=np.zeros(self.eval_envs,dtype=np.float32)
         steps_eval=np.zeros(self.eval_envs,dtype=np.float32)
         obs,rews,conts,dones,step_counts=envs.reset()
 
-        is_start=torch.ones((self.num_envs,1),device=self.net_device)
+        is_start=torch.ones((self.eval_envs,1),device=self.net_device)
         prev_recurr=torch.zeros((self.eval_envs,self.recurrent_shape),dtype=torch.float32, device=self.net_device)
         prev_latent=torch.zeros((self.eval_envs,self.latent_shape),dtype=torch.float32, device=self.net_device)
         prev_action=torch.zeros((self.eval_envs,*self.action_shape),dtype=torch.float32, device=self.net_device)
@@ -178,7 +183,7 @@ class agent_dreamer:
 
             epsiode_return+=np.array(rews)
             steps_eval+=np.array(steps)
-            is_start=torch.zeros((self.num_envs,1),device=self.net_device)
+            is_start=torch.zeros((self.eval_envs,1),device=self.net_device)
             
         self.eval_metrics["Env Steps"].append(self.total_envsteps)
         self.eval_metrics["Mean Return"].append(epsiode_return.mean())
@@ -192,41 +197,16 @@ class agent_dreamer:
         return frames
     
     def world_rollout(self,batch,idxs):
-        full_states, fresh_latents, fresh_recurrs, prior_logits, posterior_logits=self.world_model.train_rollout(batch)
-        full_states_BT=full_states.reshape(self.batch_size*self.batch_length,-1)
+        world_loss,losses,fresh_latents,fresh_recurrs=self.world_model.compute_loss(batch)
 
-        CNN_decoder_loss=self.world_model.CNN_decoder_loss(batch['images'],full_states_BT)
-        MLP_decoder_loss=self.world_model.MLP_decoder_loss(batch['vectors'],full_states_BT)
-
-        recon_loss=CNN_decoder_loss+MLP_decoder_loss
-        
-        
-        dyn_loss,rep_loss=self.world_model.kl_loss(prior_logits,posterior_logits)
-
-
-        reward_loss=self.world_model.reward_loss(batch['rewards'],full_states)
-        
-
-        continue_loss=self.world_model.continue_loss(batch['continues'],full_states_BT)
-
-        world_loss=dyn_loss + 0.1*rep_loss + recon_loss + reward_loss +continue_loss
-
-
-        fresh_batch={'recurrent':fresh_recurrs.detach(),
-                     'latents': fresh_latents.detach(),
+        fresh_batch={'recurrent':fresh_recurrs,
+                     'latents': fresh_latents,
                      'actions': batch['actions'],
                      'rewards': batch['rewards'],
                      'continues': batch['continues'],
                      'is_start': batch['is_start']
                      } 
-        metrics= {
-                    "grad_steps": self.total_gradients,
-                    "recon_loss": recon_loss,
-                    "rew_loss": reward_loss,
-                    "cont_loss": continue_loss,
-                    "dyn_loss": dyn_loss,
-                    "rep_loss": rep_loss,
-                }
+        self._world_losses=losses  # [recon, rew, cont, dyn, rep], logged together with the behaviour losses
 
         self.world_optimizer.zero_grad()
         world_loss.backward()
@@ -237,56 +217,67 @@ class agent_dreamer:
 
         
 
-        self.write_back_states(fresh_recurrs.detach().cpu(),fresh_latents.detach().cpu(),idxs)
-        self.update_world_metrics(metrics)
+        self.write_back_states(fresh_recurrs,fresh_latents,idxs)
 
         return fresh_batch
 
-    
-    def update_world_metrics(self,metrics):
+    def log_step_metrics(self,behav_losses):
+        # One small GPU tensor per step; no .item() (= GPU sync) in the hot loop.
+        self._pending_metrics.append((self.total_gradients,torch.cat([self._world_losses,behav_losses])))
+        if len(self._pending_metrics)>=self.log_every:
+            self.flush_metrics()
 
-        self.world_metrics["Grad steps"].append(self.total_gradients)
-        self.world_metrics['Recon loss'].append((metrics['recon_loss']/100).detach().cpu().item())  #divided by a 100
-        self.world_metrics['Rew loss'].append(metrics['rew_loss'].detach().cpu().item())
-        self.world_metrics['Cont loss'].append(metrics['cont_loss'].detach().cpu().item())
-        self.world_metrics['Dyn loss'].append(metrics['dyn_loss'].detach().cpu().item())
-        self.world_metrics['Rep loss'].append(metrics['rep_loss'].detach().cpu().item())
+    def flush_metrics(self):
+        # Move buffered metrics to the python lists used for plotting/checkpoints (one sync for all of them).
+        if not self._pending_metrics:
+            return
+        steps=[s for s,_ in self._pending_metrics]
+        vals=torch.stack([v for _,v in self._pending_metrics]).float().cpu().tolist()
+        self._pending_metrics=[]
+        wm,bm=self.world_metrics,self.behaviour_metrics
+        for step,v in zip(steps,vals):
+            wm["Grad steps"].append(step)
+            wm['Recon loss'].append(v[0]/100)  #divided by a 100
+            wm['Rew loss'].append(v[1])
+            wm['Cont loss'].append(v[2])
+            wm['Dyn loss'].append(v[3])
+            wm['Rep loss'].append(v[4])
+            bm["Grad steps"].append(step)
+            bm['Critic loss'].append(v[5])
+            bm['Actor loss'].append(v[6])
+            bm["log_prob_loss"].append(v[7])
+            bm["entropy_loss"].append(v[8])
+            bm["Advantage_mean"].append(v[9])
 
     @torch.compile
     def imagine_traj(self,latents,recurrs,H):
-        
-        # Lists to collect per-step outputs
-        
-
-        lprob_list=[]
-        entropy_list=[]
-        full_state_list = []
-        
-        
-
-        full_state_list.append(torch.cat((recurrs,latents),dim=-1))
+        # The imagined states are detached in the losses, so the world model and the action
+        # sampling only need to run forward: do the rollout under no_grad (no autograd graph for
+        # 15 steps of the 2048-unit GRU), then score all H+1 states with the actor in ONE batched
+        # call with gradients. Same samples (same RNG calls in the same order) and the same
+        # gradients as computing log-prob/entropy inside the loop.
+        full_state_list=[torch.cat((recurrs,latents),dim=-1)]
+        lat_list,rec_list,act_list=[],[],[]
         prev_latent = latents
         prev_recurr = recurrs
+        with torch.no_grad(), torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
+            for t in range(H+1):
+                act_env,_,_=self.act_learner(prev_latent,prev_recurr)
+                lat_list.append(prev_latent); rec_list.append(prev_recurr); act_list.append(act_env)
+                if t==H:
+                    break  # action for last step (only its log-prob/entropy are used)
+                rec=self.world_model.rnn(prev_recurr,prev_latent,act_env)
+                latent,_=self.world_model.prior_nn(rec)
+                prev_latent,prev_recurr=latent,rec
+                full_state_list.append(torch.cat((rec,latent),dim=-1))
 
-        
-
-        for t in range(H):
-            act_env,lprob,entropy=self.act_learner(prev_latent.detach(),prev_recurr.detach())
-            rec=self.world_model.rnn(prev_recurr,prev_latent,act_env)
-            latent,_=self.world_model.prior_nn(rec)
-            prev_latent,prev_recurr=latent,rec
-            full_state_list.append(torch.cat((rec,latent),dim=-1))
-            lprob_list.append(lprob)
-            entropy_list.append(entropy)
-
-        act_env,lprob,entropy=self.act_learner(prev_latent.detach(),prev_recurr.detach())  #calculate action for last step
-        lprob_list.append(lprob)
-        entropy_list.append(entropy)
-
-        # Stack into tensors: [B, H, …]
-        full_states= torch.stack(full_state_list, dim=1).detach()
-        act_lprob= (torch.stack(lprob_list, dim=1)).sum(-1,keepdim=True)
-        act_entropy=(torch.stack(entropy_list,dim=1)).sum(-1,keepdim=True)
+        N=latents.shape[0]
+        with torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
+            lprob,entropy=self.actor.log_prob_entropy(torch.cat(lat_list,0),torch.cat(rec_list,0),torch.cat(act_list,0))
+        # [ (H+1)*N, A ] -> [N, H+1, 1]
+        act_lprob=lprob.reshape(H+1,N,-1).transpose(0,1).sum(-1,keepdim=True)
+        act_entropy=entropy.reshape(H+1,N,-1).transpose(0,1).sum(-1,keepdim=True)
+        full_states= torch.stack(full_state_list, dim=1)
 
         return full_states, act_lprob, act_entropy
     
@@ -301,13 +292,15 @@ class agent_dreamer:
 
 
         full_state,act_lprob,act_entropy=self.imagine_traj(latents_flat,recurr_flat,H)   
-        imag_val,imag_val_logits=self.critic(full_state)
+        with torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
+            imag_val,imag_val_logits=self.critic(full_state)
 
         
         with torch.no_grad():
-            imag_rew,_=self.world_model.reward_nn(full_state)
-            imag_cont=self.world_model.Continue_nn.imagination(full_state)
-            target_val,_=self.target_critic(full_state)
+            with torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
+                imag_rew,_=self.world_model.reward_nn(full_state)
+                imag_cont=self.world_model.Continue_nn.imagination(full_state)
+                target_val,_=self.target_critic(full_state)
             lamda_val=L.lamda_return(imag_rew,imag_val.detach(),imag_cont)  
             offset,scale=self.Perc_Normalizer(lamda_val.squeeze(-1),update=True)
             raw_adv = ((lamda_val-target_val)/scale).detach() 
@@ -333,12 +326,7 @@ class agent_dreamer:
 
         self.soft_update()
 
-        self.behaviour_metrics["Grad steps"].append(self.total_gradients)
-        self.behaviour_metrics['Critic loss'].append(critic_loss.detach().cpu().item())
-        self.behaviour_metrics['Actor loss'].append(actor_loss.detach().cpu().item())
-        self.behaviour_metrics["log_prob_loss"].append(act_lprob.mean().detach().cpu().item())
-        self.behaviour_metrics["entropy_loss"].append(act_entropy.mean().detach().cpu().item())
-        self.behaviour_metrics["Advantage_mean"].append(raw_adv.mean().detach().cpu().item())
+        self.log_step_metrics(torch.stack([critic_loss,actor_loss,act_lprob.mean(),act_entropy.mean(),raw_adv.mean()]).detach().float())
 
 
         self.total_gradients+=1
@@ -348,8 +336,10 @@ class agent_dreamer:
 
     @torch.no_grad()
     def soft_update(self, tau=0.02):
-        for p_t, p in zip(self.target_critic.parameters(), self.critic.parameters()):
-            p_t.copy_(tau * p + (1 - tau) * p_t)
+        # p_t = tau*p + (1-tau)*p_t for all tensors in two fused kernels
+        p_t,p=list(self.target_critic.parameters()),list(self.critic.parameters())
+        torch._foreach_mul_(p_t,1-tau)
+        torch._foreach_add_(p_t,p,alpha=tau)
 
     def _checkpoint_modules(self):
         wm = self.world_model
@@ -370,6 +360,7 @@ class agent_dreamer:
         return modules
     
     def save_checkpoint(self, path=None, include_optimizers=True, extra_info=None):
+        self.flush_metrics()
         if path is None:
             folder = os.getcwd()
             filename = f"checkpoint_step_{self.total_envsteps}.pt"
@@ -451,25 +442,38 @@ class agent_dreamer:
         return action_env,act_sampled,distrib    
 
     def sample_buffers(self):   
+        # Same indices as ReplayBuffer.sample_OQ, but each field is gathered straight into a pinned
+        # host buffer and copied to the GPU in one async transfer per field. Images stay uint8
+        # (4x less PCIe traffic); the encoder/decoder loss convert them to float on the GPU.
         B_total=self.batch_size
         B=B_total//self.num_envs   
         T=self.batch_length
-        samples,idxs=zip(*[buffer.sample_OQ(B,T) for buffer in self.buffers])
-        batch={}
-        for key in samples[0].keys():
-            if samples[0][key] is None:
-                batch[key]=None
-            else:
-                batch[key]=torch.cat([sample[key] for sample in samples],dim=0) 
-        return batch, list(idxs)
+        idxs=[buffer.sample_OQ_idxs(B,T) for buffer in self.buffers]
+        fields=self.buffers[0].fields()
+        if self._staging is None:
+            self._staging={k:torch.empty((B_total,T,*t.shape[1:]),dtype=t.dtype,pin_memory=True) for k,t in fields.items()}
+            self._staging_event=torch.cuda.Event()
+        else:
+            self._staging_event.synchronize()  # previous copy out of the staging buffers has finished
+        for n,(buffer,idx) in enumerate(zip(self.buffers,idxs)):
+            flat=idx.reshape(-1)
+            for k,t in buffer.fields().items():
+                torch.index_select(t,0,flat,out=self._staging[k][n*B:(n+1)*B].view(B*T,*t.shape[1:]))
+        batch={"images":None,"vectors":None}
+        for k,t in self._staging.items():
+            batch[k]=t.to(self.net_device,non_blocking=True)
+        self._staging_event.record()
+        return batch, idxs
     
     def write_back_states(self,fresh_recurr,fresh_latents,idxs):
         B=self.cfg.batch_size//self.num_envs
+        fresh_recurr=fresh_recurr.cpu()  # one device->host copy each (this also syncs, which is required here)
+        fresh_latents=fresh_latents.cpu()
         n=0
         for buffers,idx in zip(self.buffers,idxs):
-            idx=idx
-            buffers.latents[idx] = fresh_latents[n:n+B]
-            buffers.recurr[idx] = fresh_recurr[n:n+B]
+            flat=idx.reshape(-1)
+            buffers.latents.index_copy_(0,flat,fresh_latents[n:n+B].reshape(-1,fresh_latents.shape[-1]))
+            buffers.recurr.index_copy_(0,flat,fresh_recurr[n:n+B].reshape(-1,fresh_recurr.shape[-1]))
             n+=B
     def debug_world_model_grad(self,world_model):
         leaking = []
@@ -481,4 +485,4 @@ class agent_dreamer:
             for n in leaking:
                 print("  -", n)
         else:
-            print("\nNo world model gradients. Detach is correct.")
+            print("\nNo world model gradients. Detach is correct.")
