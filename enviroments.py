@@ -50,20 +50,23 @@ def worker(remote,master_remote,env_fn):
         print("worker interrupted")
 
     finally:
-        env.env.close    
+        env.close()
 
 class VecEnv:
     def __init__(self,envs_list):
         
         self.num_env=len(envs_list) #N
 
+        # spawn (not fork): the parent already holds CUDA and a MuJoCo GL context,
+        # neither of which survives fork().
+        ctx=mp.get_context("spawn")
         # N pipes for (master, worker) communication, 
-        self.master_remotes, self.worker_remotes=zip(*[mp.Pipe() for _ in range(self.num_env)])
+        self.master_remotes, self.worker_remotes=zip(*[ctx.Pipe() for _ in range(self.num_env)])
 
         #spawn N workers
         self.processes=[]
         for worker_remote,master_remote, envs in zip(self.worker_remotes,self.master_remotes, envs_list):
-            p=mp.Process(target=worker, args=(worker_remote,master_remote,envs))
+            p=ctx.Process(target=worker, args=(worker_remote,master_remote,envs))
             p.daemon=True
             p.start()
             worker_remote.close() # close worker remote from master side 
@@ -128,4 +131,4 @@ def build_envs(agent,num_envs,seed=True):
         )
         for k in range(num_envs)
     ]
-    return VecEnv(envs)
+    return VecEnv(envs)
