@@ -70,6 +70,7 @@ class agent_dreamer:
         self.total_gradients=0
 
         self.use_bf16=self.cfg.get("precision","bf16")=="bf16"
+        self.horizon=333   # JAX `horizon`: discount 1-1/333 ~= 0.997
         self.log_every=max(int(self.cfg.get("log_every",1)),1)
         self._pending_metrics=[]   # per-step loss tensors kept on GPU, moved to CPU every log_every steps
         self._staging=None         # pinned host buffers for batch sampling
@@ -291,34 +292,35 @@ class agent_dreamer:
         latents_flat=latents.reshape(B*T,-1)
 
 
-        full_state,act_lprob,act_entropy=self.imagine_traj(latents_flat,recurr_flat,H)   
+        full_state,act_lprob,act_entropy=self.imagine_traj(latents_flat,recurr_flat,H)   # states t=0..H
         with torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
             imag_val,imag_val_logits=self.critic(full_state)
 
-        
+        # JAX DreamerV3 imag_loss (slowtar=False, contdisc=True, horizon=333, lam=0.95, actent=3e-4, slowreg=1)
         with torch.no_grad():
             with torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
                 imag_rew,_=self.world_model.reward_nn(full_state)
-                imag_cont=self.world_model.Continue_nn.imagination(full_state)
-                target_val,_=self.target_critic(full_state)
-            lamda_val=L.lamda_return(imag_rew,imag_val.detach(),imag_cont)  
-            offset,scale=self.Perc_Normalizer(lamda_val.squeeze(-1),update=True)
-            raw_adv = ((lamda_val-target_val)/scale).detach() 
-            th_lamda,th_target_val=L.twohot(lamda_val),L.twohot(target_val)
-    
+                _,con_logit=self.world_model.Continue_nn(full_state)
+                slow_val,_=self.target_critic(full_state)
+            con=torch.sigmoid(con_logit)*(1-1/self.horizon)        # continuation prob, discount folded in
+            val=imag_val.detach()
+            ret=L.lambda_return_jax(imag_rew,val,con,0.95*torch.ones_like(con))   # [N,H,1], R_t for t=0..H-1
+            weight=torch.cumprod(con,dim=1)[:,:-1]                   # sg(cumprod(con))[:, :-1]
+            offset,scale=self.Perc_Normalizer(ret.squeeze(-1),update=True)
+            raw_adv=(ret-val[:,:-1])/scale                          # baseline: critic, not slow critic
+            th_ret,th_slow=L.twohot(ret),L.twohot(slow_val[:,:-1])
+        self._imag_ret=ret
 
-
-        entropy_loss=(3e-4*act_entropy).mean()
-        lprob_loss=(raw_adv*act_lprob).mean()  
-
-        actor_loss=-(lprob_loss+entropy_loss)
+        entropy_term=3e-4*act_entropy[:,:-1]
+        lprob_term=raw_adv*act_lprob[:,:-1]
+        actor_loss=(weight*-(lprob_term+entropy_term)).mean()
 
         self.actor_optimizer.zero_grad()
         actor_loss.backward()
         self.actor_optimizer.step()
         
-
-        critic_loss=(L.twohot_loss(th_lamda[:,:-1].detach(),imag_val_logits[:,:-1]) + L.twohot_loss(th_target_val[:,:-1].detach(),imag_val_logits[:,:-1]))
+        logits=imag_val_logits[:,:-1]
+        critic_loss=(weight.squeeze(-1)*(L.twohot_nll(th_ret,logits)+L.twohot_nll(th_slow,logits))).mean()
         
         self.critic_optimizer.zero_grad()
         critic_loss.backward()
@@ -326,7 +328,7 @@ class agent_dreamer:
 
         self.soft_update()
 
-        self.log_step_metrics(torch.stack([critic_loss,actor_loss,act_lprob.mean(),act_entropy.mean(),raw_adv.mean()]).detach().float())
+        self.log_step_metrics(torch.stack([critic_loss,actor_loss,act_lprob[:,:-1].mean(),act_entropy[:,:-1].mean(),raw_adv.mean()]).detach().float())
 
 
         self.total_gradients+=1

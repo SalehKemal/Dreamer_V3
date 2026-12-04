@@ -99,6 +99,21 @@ def prior_posterior_loss(prior_probs,posterior_probs,B_dyn=1,B_rep=0.1):
     return dyn_loss+rep_loss
 
 
+def twohot_nll(two_hot,logits):
+    # per-element two-hot cross entropy (no reduction), shape logits.shape[:-1]
+    return -(two_hot*torch.log_softmax(logits,dim=-1)).sum(-1)
+
+def lambda_return_jax(rew,boot,live,cont_lam):
+    """JAX DreamerV3 lambda_return. Inputs [B,T,1] indexed by state t=0..T-1; returns [B,T-1,1]:
+        R_t = rew_{t+1} + live_{t+1} * ((1-c_{t+1}) * boot_{t+1} + c_{t+1} * R_{t+1}),   R_{T-1} = boot_{T-1}
+    live = discount*(1-terminal), c = lambda*(1-last)."""
+    live,cont_lam=live[:,1:],cont_lam[:,1:]
+    interm=rew[:,1:]+(1-cont_lam)*live*boot[:,1:]
+    rets=[boot[:,-1]]
+    for t in reversed(range(live.shape[1])):
+        rets.append(interm[:,t]+live[:,t]*cont_lam[:,t]*rets[-1])
+    return torch.stack(list(reversed(rets))[:-1],dim=1)
+
 def lamda_return(reward,value,cont,gamma=0.997,lamda=0.95):
     """
     reward: [B,T,1]
