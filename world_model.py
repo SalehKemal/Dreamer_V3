@@ -166,7 +166,7 @@ class World_model(nn.Module):
             continue_loss=self.continue_loss(batch['continues'],full_states_BT)
         world_loss=dyn_loss + 0.1*rep_loss + recon_loss + reward_loss +continue_loss
         losses=torch.stack([recon_loss,reward_loss,continue_loss,dyn_loss,rep_loss]).detach()
-        return world_loss, losses, fresh_latents.detach(), fresh_recurrs.detach()
+        return world_loss, losses, fresh_latents.detach(), fresh_recurrs.detach(), full_states
 
     def CNN_decoder_loss(self,images,full_states): #full tate is B*T flattened 
         if images is None:

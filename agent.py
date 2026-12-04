@@ -97,6 +97,7 @@ class agent_dreamer:
             "log_prob_loss":[],
             "entropy_loss":[],
             "Advantage_mean":[],
+            "Repval loss":[],
         }
     
     @torch.inference_mode()
@@ -198,7 +199,10 @@ class agent_dreamer:
         return frames
     
     def world_rollout(self,batch,idxs):
-        world_loss,losses,fresh_latents,fresh_recurrs=self.world_model.compute_loss(batch)
+        # Losses only; all parameters are updated together in behaviour_training (one joint step, as in JAX).
+        world_loss,losses,fresh_latents,fresh_recurrs,full_states=self.world_model.compute_loss(batch)
+        self._world_loss=world_loss
+        self._rep_feat=full_states   # posterior features, WITH gradient (replay value loss trains the world model too)
 
         fresh_batch={'recurrent':fresh_recurrs,
                      'latents': fresh_latents,
@@ -209,11 +213,6 @@ class agent_dreamer:
                      } 
         self._world_losses=losses  # [recon, rew, cont, dyn, rep], logged together with the behaviour losses
 
-        self.world_optimizer.zero_grad()
-        world_loss.backward()
-        #torch.nn.utils.clip_grad_norm_(self.world_model.parameters(), max_norm=1000.0)
-        self.world_optimizer.step()
-        self.world_optimizer.zero_grad()
         
 
         
@@ -249,6 +248,7 @@ class agent_dreamer:
             bm["log_prob_loss"].append(v[7])
             bm["entropy_loss"].append(v[8])
             bm["Advantage_mean"].append(v[9])
+            bm["Repval loss"].append(v[10])
 
     @torch.compile
     def imagine_traj(self,latents,recurrs,H):
@@ -315,26 +315,50 @@ class agent_dreamer:
         lprob_term=raw_adv*act_lprob[:,:-1]
         actor_loss=(weight*-(lprob_term+entropy_term)).mean()
 
-        self.actor_optimizer.zero_grad()
-        actor_loss.backward()
-        self.actor_optimizer.step()
-        
         logits=imag_val_logits[:,:-1]
         critic_loss=(weight.squeeze(-1)*(L.twohot_nll(th_ret,logits)+L.twohot_nll(th_slow,logits))).mean()
-        
-        self.critic_optimizer.zero_grad()
-        critic_loss.backward()
-        self.critic_optimizer.step()
+
+        repval_loss=self.replay_value_loss(batch,ret)
+
+        # One backward over the summed losses, then every optimizer steps (JAX: single loss, single update).
+        # Each loss only reaches its own modules: actor (actor), critic (critic), world+repval (world model, critic).
+        total=self._world_loss+actor_loss+critic_loss+0.3*repval_loss
+        for opt in (self.world_optimizer,self.actor_optimizer,self.critic_optimizer):
+            opt.zero_grad()
+        total.backward()
+        for opt in (self.world_optimizer,self.actor_optimizer,self.critic_optimizer):
+            opt.step()
+        self._world_loss=self._rep_feat=None
 
         self.soft_update()
 
-        self.log_step_metrics(torch.stack([critic_loss,actor_loss,act_lprob[:,:-1].mean(),act_entropy[:,:-1].mean(),raw_adv.mean()]).detach().float())
+        self.log_step_metrics(torch.stack([critic_loss,actor_loss,act_lprob[:,:-1].mean(),act_entropy[:,:-1].mean(),raw_adv.mean(),repval_loss]).detach().float())
 
 
         self.total_gradients+=1
 
 
         #self.debug_world_model_grad(self.world_model)
+
+    def replay_value_loss(self,batch,imag_ret):
+        """JAX repl_loss (repval_grad=True, scale 0.3): critic trained on the replayed (posterior) states with
+        lambda-returns over the real rewards/terminals, bootstrapped from the imagined return of each state."""
+        B,T=self.batch_size,self.batch_length
+        with torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
+            _,rep_logits=self.critic(self._rep_feat)                       # [B,T,bins], grads -> critic + world model
+        with torch.no_grad():
+            with torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
+                rep_slow,_=self.target_critic(self._rep_feat.detach())
+            rew,cont,is_start=batch['rewards'],batch['continues'],batch['is_start']
+            # last_t: step t ends its episode = step t+1 starts a new one (unknown for the final step -> 0)
+            last=torch.cat((is_start[:,1:],torch.zeros_like(is_start[:,:1])),dim=1)
+            boot=imag_ret[:,0].reshape(B,T,1)
+            live=cont*(1-1/self.horizon)
+            ret=L.lambda_return_jax(rew,boot,live,0.95*(1-last))         # [B,T-1,1]
+            w=(1-last)[:,:-1].squeeze(-1)
+            th_ret,th_slow=L.twohot(ret),L.twohot(rep_slow[:,:-1])
+        logits=rep_logits[:,:-1]
+        return (w*(L.twohot_nll(th_ret,logits)+L.twohot_nll(th_slow,logits))).mean()
 
     @torch.no_grad()
     def soft_update(self, tau=0.02):
