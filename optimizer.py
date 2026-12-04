@@ -56,12 +56,15 @@ class LaProp(Optimizer):
             # exp_avg_sq=B2*exp_avg_sq +(1-B2)*grad^2
             torch._foreach_mul_(exp_avg_sqs,beta2)
             torch._foreach_addcmul_(exp_avg_sqs,grads,grads,value=1-beta2)
-            # normalized grad = grad/(sqrt(exp_avg_sq)+eps)
+            # normalized grad = grad/(sqrt(exp_avg_sq/(1-B2^t))+eps)   (bias-corrected, as optax scale_by_rms in JAX DreamerV3)
+            bc2=1-beta2**self.step_count
             denom=torch._foreach_sqrt(exp_avg_sqs)
+            torch._foreach_div_(denom,bc2**0.5)
             torch._foreach_add_(denom,eps)
             step_of_this_grad=torch._foreach_div(grads,denom)
             # exp_avg= B1*exp_avg +(1-B1)*normalized grad
             torch._foreach_mul_(exp_avgs,beta1)
             torch._foreach_add_(exp_avgs,step_of_this_grad,alpha=1-beta1)
-            # p= p-lr*exp_avg
-            torch._foreach_add_(params,exp_avgs,alpha=-lr)
+            # p= p-lr*exp_avg/(1-B1^t)   (bias-corrected momentum, as optax scale_by_momentum in JAX DreamerV3)
+            bc1=1-beta1**self.step_count
+            torch._foreach_add_(params,exp_avgs,alpha=-lr/bc1)
