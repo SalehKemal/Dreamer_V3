@@ -17,17 +17,6 @@ class LaProp(Optimizer):
         super(LaProp, self).__init__(params, defaults)
         self.step_count=0
 
-    def load_state_dict(self, state_dict):
-        super().load_state_dict(state_dict)
-        # checkpoints from before the GRU input padding (networks.rnn) have moments with fewer
-        # input columns than the padded weight; pad them with zeros to match
-        for group in self.param_groups:
-            for p in group['params']:
-                st=self.state.get(p,{})
-                for k,v in st.items():
-                    if torch.is_tensor(v) and v.dim()==2 and p.dim()==2 and v.shape[0]==p.shape[0] and v.shape[1]<p.shape[1]:
-                        st[k]=torch.nn.functional.pad(v,(0,p.shape[1]-v.shape[1]))
-
     @torch.no_grad()
     def step(self, closure=None):
         self.step_count+=1

@@ -59,14 +59,14 @@ def mlp(input_size,hiddenSizes,output_size=None,activation=nn.Tanh(),finish_act=
     
     for sizes in hiddenSizes:
         layers.append(nn.Linear(curr_inp_size,sizes).apply(weight_init))
-        layers.append(RMSNorm(sizes,eps=1e-3))
+        layers.append(RMSNorm(sizes))
         layers.append(activation)
         curr_inp_size=sizes
     
     
     layers.append(nn.Linear(curr_inp_size,output_size).apply(weight_init))
     if finish_act:
-        layers.append(RMSNorm(output_size,eps=1e-3))
+        layers.append(RMSNorm(output_size))
         layers.append(activation)
 
     return nn.Sequential(*layers)
@@ -78,17 +78,15 @@ activ_map={
 }
 
 class RMSNorm(nn.Module):
-    def __init__(self, dim, eps=1e-8):
+    # JAX DreamerV3 Norm(impl='rms'): x * rsqrt(mean(x^2) + 1e-4) * scale, computed in float32
+    def __init__(self, dim, eps=1e-4):
         super().__init__()
         self.eps = eps
         self.scale = nn.Parameter(torch.ones(dim))  # learnable weight
 
     def forward(self, x):
-        # rms over last dimension (computed in float32, like the JAX Norm, so it is safe under bf16 autocast)
-        y = x.float()
-        rms = y.norm(dim=-1, keepdim=True) / (y.shape[-1] ** 0.5)
-        x_normed = y / (rms + self.eps)
-        return (self.scale * x_normed).to(x.dtype)
+        y = F.rms_norm(x.float(), (x.shape[-1],), self.scale, self.eps)
+        return y.to(x.dtype)
     
 
 
@@ -118,7 +116,7 @@ class CNNEncoder(nn.Module):
         self.output_dim=flat_dim
     def forward (self,x):
         
-        x = x.float() / 255.0   # center image from [0,255] to [0,1]
+        x = x.float() / 255.0 - 0.5   # [0,255] -> [-0.5,0.5] as in JAX DreamerV3
         e = self.model(x)            # [B, C', H', W']
         e = e.flatten(start_dim=1)   # [B, D]
         return e
@@ -270,7 +268,29 @@ class Posterior_nn(nn.Module):
     def inital_state(self,B):
         return torch.zeros(B,self.latent_size,device=self.representation.weight.device)
 
+class BlockLinear(nn.Module):
+    """g independent dense layers applied to g equal input groups (JAX nn.BlockLinear)."""
+    def __init__(self,in_features,out_features,groups):
+        super().__init__()
+        assert in_features%groups==0 and out_features%groups==0
+        self.groups=groups
+        i,o=in_features//groups,out_features//groups
+        w=torch.empty(groups,i,o)
+        nn.init.trunc_normal_(w,mean=0.0,std=1.0,a=-2.0,b=2.0)
+        self.weight=nn.Parameter(w*(1.1368*np.sqrt(1.0/i)))  # same fan-in init as weight_init
+        self.bias=nn.Parameter(torch.zeros(out_features))
+
+    def forward(self,x):  # x: [B, in] -> [B, out]
+        B=x.shape[0]
+        y=torch.einsum("bgi,gio->bgo",x.reshape(B,self.groups,-1),self.weight)
+        return y.reshape(B,-1)+self.bias
+
+
 class rnn(nn.Module):
+    """Block GRU of JAX DreamerV3 (RSSM._core, dynlayers=1):
+    deter, stoch and (normalized) action are each embedded by Linear+RMSNorm+act to `hidden` units,
+    the embedding is appended to every deter block, then one BlockLinear hidden layer and a BlockLinear
+    producing the reset/candidate/update gates per block (no norm on the gates)."""
     def __init__(self,action_shape,cfg):
         super().__init__()  
         if isinstance(action_shape,tuple):
@@ -278,41 +298,34 @@ class rnn(nn.Module):
         elif isinstance(action_shape,int):
             self.action_shape=action_shape
 
-        self.recurr_units=cfg.gru.blocks*cfg.units
+        self.blocks=cfg.gru.blocks
+        hidden=cfg.units
+        self.recurr_units=cfg.gru.blocks*cfg.units   # deter size
         self.init_recurr=nn.Parameter(torch.zeros(1,self.recurr_units))
-
         self.latent_shape=cfg.latents*(cfg.units//16)
-        self.input_size=self.latent_shape+self.action_shape
-        #procces action and stoch
-        # The concat width (2048+512+action_dim) is not a multiple of 8, which makes cuBLAS fall back to
-        # slow non-tensor-core GEMMs. We zero-pad the input (and the weight's input columns) to a multiple
-        # of 8. The padded columns always multiply zeros, so the math (and the init) are unchanged.
-        true_in=self.input_size+self.recurr_units
-        self.in_pad=(-true_in)%8
-        mix=nn.Linear(true_in,3*self.recurr_units,bias=False).apply(weight_init)
-        # skip_init: don't run nn.Linear's default init (it would consume RNG and shift every later init)
-        self.mix=torch.nn.utils.skip_init(nn.Linear,true_in+self.in_pad,3*self.recurr_units,bias=False)
-        with torch.no_grad():
-            self.mix.weight.zero_()
-            self.mix.weight[:,:true_in].copy_(mix.weight)
-        self.norm=RMSNorm(3*self.recurr_units)
-        self._register_load_state_dict_pre_hook(self._pad_old_checkpoint)
+        act=activ_map[cfg.gru.activation]
 
-    def _pad_old_checkpoint(self,state_dict,prefix,*args):
-        # checkpoints saved before the padding have an un-padded mix weight
-        k=prefix+"mix.weight"
-        w=state_dict.get(k)
-        if w is not None and w.shape[1]+self.in_pad==self.mix.weight.shape[1]:
-            state_dict[k]=F.pad(w,(0,self.in_pad))
+        def embed(n_in):
+            return nn.Sequential(nn.Linear(n_in,hidden).apply(weight_init),RMSNorm(hidden),act)
+        self.in_deter=embed(self.recurr_units)
+        self.in_stoch=embed(self.latent_shape)
+        self.in_action=embed(self.action_shape)
+
+        g=self.blocks
+        block_in=self.recurr_units+g*3*hidden
+        self.hid=BlockLinear(block_in,self.recurr_units,g)
+        self.hid_norm=RMSNorm(self.recurr_units)
+        self.hid_act=act
+        self.gru=BlockLinear(self.recurr_units,3*self.recurr_units,g)
 
     def forward(self,det_state,stoc_state,action):
-        z=torch.cat((det_state,stoc_state,action),dim=-1)
-        if self.in_pad:
-            z=F.pad(z,(0,self.in_pad))
-        g=self.mix(z)
-        parts=self.norm(g).float()
-
-        r,c,u=torch.chunk(parts,3,dim=-1)
+        B,g=det_state.shape[0],self.blocks
+        action=action/torch.clamp(action.abs(),min=1.0).detach()   # a / sg(max(1,|a|))
+        x=torch.cat((self.in_deter(det_state),self.in_stoch(stoc_state),self.in_action(action)),dim=-1)  # [B,3h]
+        x=torch.cat((det_state.to(x.dtype).reshape(B,g,-1),x.unsqueeze(1).expand(B,g,x.shape[-1])),dim=-1).reshape(B,-1)
+        x=self.hid_act(self.hid_norm(self.hid(x)))
+        gates=self.gru(x).float().reshape(B,g,-1)        # per block: [reset | cand | update]
+        r,c,u=[t.reshape(B,-1) for t in gates.chunk(3,dim=-1)]
         r=torch.sigmoid(r)
         c=torch.tanh(r*c)
         u=torch.sigmoid(u-1) 
@@ -335,7 +348,7 @@ class Reward_mlp(nn.Module):
         self.head=nn.Linear(units,self.bins)
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)
-        self.model=nn.Sequential(nn.Linear(input_size,units).apply(weight_init),RMSNorm(units,eps=1e-3),activ_map[cfg.reward.activation],self.head)
+        self.model=nn.Sequential(nn.Linear(input_size,units).apply(weight_init),RMSNorm(units),activ_map[cfg.reward.activation],self.head)
     def forward(self,full_state):
         x_logits=self.model(full_state).float()
         x=torch.softmax(x_logits,dim=-1)
@@ -349,7 +362,7 @@ class Continue_mlp(nn.Module):
         super().__init__()
         input_size=cfg.latents*(cfg.units//16) + cfg.units*cfg.gru.blocks
         units=cfg.units
-        self.model=nn.Sequential(nn.Linear(input_size,units).apply(weight_init),RMSNorm(units,eps=1e-3),activ_map[cfg.Continue.activation],nn.Linear(units,1).apply(weight_init))
+        self.model=nn.Sequential(nn.Linear(input_size,units).apply(weight_init),RMSNorm(units),activ_map[cfg.Continue.activation],nn.Linear(units,1).apply(weight_init))
     def forward(self,full_state):
         cont_logit=self.model(full_state).float()
         cont=torch.sigmoid(cont_logit)
@@ -507,13 +520,13 @@ def weight_init(m):
             m.bias.data.fill_(0.0)
 
 class ChannelLayerNorm(nn.Module):
-    def __init__(self, num_channels, eps=1e-5):
+    # JAX DreamerV3 conv norm: Norm(impl='rms') over the channel axis, separately at every pixel
+    def __init__(self, num_channels, eps=1e-4):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(1, num_channels, 1, 1))
-        self.bias = nn.Parameter(torch.zeros(1, num_channels, 1, 1))
         self.eps = eps
 
     def forward(self, x):  # x: [B, C, H, W]
         y = x.float()
-        var, mean = torch.var_mean(y, dim=(2, 3), unbiased=False, keepdim=True)  # one pass instead of two
-        return (self.weight * (y - mean) * torch.rsqrt(var + self.eps) + self.bias).to(x.dtype)
+        ms = y.square().mean(dim=1, keepdim=True)
+        return (y * torch.rsqrt(ms + self.eps) * self.weight).to(x.dtype)
