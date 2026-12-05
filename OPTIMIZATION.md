@@ -211,6 +211,11 @@ Checked against `danijar/dreamerv3` (main branch: `agent.py`, `rssm.py`,
 * `1633bf5`: #7 replay value loss, plus one joint update of world model, actor
   and critic from a single summed loss (as JAX does; before, the world model
   stepped first and imagination then used the updated model)
+* `958f179`: exact `is_last` flag for the replay value loss. The buffer now stores
+  it (1 on the terminal step written when an env finishes), instead of inferring
+  `last[t]` from `is_start[t+1]`, which was unknown for the final step of each
+  sampled window. On real cartpole data the stored flag equals `is_start[t+1]`
+  wherever that was defined. Speed unchanged (107.6 ms/step).
 
 Checkpoints from before `007816a` no longer load (the GRU changed). The metric
 dictionaries gain a `Repval loss` entry.
@@ -247,9 +252,9 @@ What `main` did, in rough order of likely impact:
    `x/(rms+eps)` (JAX: `x*rsqrt(mean(x^2)+eps)`, eps 1e-4).
 
 Still not identical to JAX (small): the learned initial recurrent state
-(`tanh` of a trained parameter; JAX starts from zeros), and in the replay value
-loss the "episode ends here" flag of the last step in each sampled sequence is
-unknown (treated as 0; at most 1 of 64 steps, only at episode boundaries).
+(`tanh` of a trained parameter; the current JAX code starts from zeros, while the
+first DreamerV3 release had this learned start as an option). It only affects the
+first step of each episode.
 
 Already matching JAX before: loss scales (dyn 1.0, rep 0.1), free nats 1, unimix 1%,
 symexp two-hot bins, AGC 0.3 / pmin 1e-3, lr 4e-5, eps 1e-20, warm-up 1000,
