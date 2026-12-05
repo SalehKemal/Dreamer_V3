@@ -300,9 +300,10 @@ class ReplayBuffer:
         self.latents=torch.zeros((capacity,latent_shape), dtype=torch.float32,pin_memory=True)
         self.recurr=torch.zeros((capacity,recurr_shape), dtype=torch.float32,pin_memory=True)
         self.is_start=torch.zeros((capacity,1),dtype=torch.float32,pin_memory=True)
+        self.is_last=torch.zeros((capacity,1),dtype=torch.float32,pin_memory=True)  # 1 = last step of its episode (JAX is_last)
 
 
-    def add(self,obs,reward,cont,action,latent,recurr,is_start):
+    def add(self,obs,reward,cont,action,latent,recurr,is_start,is_last=0.0):
         img=obs["images"]
         vec=obs["vectors"]
         
@@ -315,6 +316,7 @@ class ReplayBuffer:
         self.rewards[self.idx]=torch.as_tensor(reward,dtype=self.rewards.dtype)
         self.continues[self.idx]=torch.as_tensor(cont,dtype=self.continues.dtype)
         self.is_start[self.idx]=torch.as_tensor(is_start,dtype=self.is_start.dtype)
+        self.is_last[self.idx]=is_last
         self.latents[self.idx]=latent.clone()
         self.recurr[self.idx]=recurr.clone()
         self.idx=(self.idx + 1)% self.capacity
@@ -344,9 +346,10 @@ class ReplayBuffer:
         samp_latents=self.latents[idxs].to(device,dtype=torch.float32,non_blocking=True)
         samp_recurr=self.recurr[idxs].to(device,dtype=torch.float32,non_blocking=True)    
         samp_is_start=self.is_start[idxs].to(device,dtype=torch.float32,non_blocking=True)
+        samp_is_last=self.is_last[idxs].to(device,dtype=torch.float32,non_blocking=True)
         samples={"images":samp_imgs,"vectors":samp_vecs,
                  "actions":samp_acts,"rewards":samp_rews,
-                 "continues":samp_conts, "latents":samp_latents,"recurrent": samp_recurr,"is_start": samp_is_start}
+                 "continues":samp_conts, "latents":samp_latents,"recurrent": samp_recurr,"is_start": samp_is_start,"is_last": samp_is_last}
         
         return samples, idxs
     
@@ -358,7 +361,7 @@ class ReplayBuffer:
         if self.obs_type!=1:
             f["vectors"]=self.vectors
         f.update(actions=self.actions,rewards=self.rewards,continues=self.continues,
-                 latents=self.latents,recurrent=self.recurr,is_start=self.is_start)
+                 latents=self.latents,recurrent=self.recurr,is_start=self.is_start,is_last=self.is_last)
         return f
 
     def sample_OQ_idxs(self, batch_size, batch_length):
@@ -395,9 +398,10 @@ class ReplayBuffer:
         samp_latents=self.latents[idxs].to(device,dtype=torch.float32,non_blocking=True)
         samp_recurr=self.recurr[idxs].to(device,dtype=torch.float32,non_blocking=True)    
         samp_is_start=self.is_start[idxs].to(device,dtype=torch.float32,non_blocking=True)
+        samp_is_last=self.is_last[idxs].to(device,dtype=torch.float32,non_blocking=True)
         samples={"images":samp_imgs,"vectors":samp_vecs,
                  "actions":samp_acts,"rewards":samp_rews,
-                 "continues":samp_conts, "latents":samp_latents,"recurrent": samp_recurr,"is_start": samp_is_start}
+                 "continues":samp_conts, "latents":samp_latents,"recurrent": samp_recurr,"is_start": samp_is_start,"is_last": samp_is_last}
         
         return samples, idxs
 

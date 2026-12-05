@@ -31,6 +31,8 @@ def fill_buffers(agent, n_per_buffer):
         buf.recurr[:n] = 0.0
         buf.is_start[:n] = 0.0
         buf.is_start[::500] = 1.0
+        buf.is_last[:n] = 0.0
+        buf.is_last[499::500] = 1.0
         buf.idx = n
 
 

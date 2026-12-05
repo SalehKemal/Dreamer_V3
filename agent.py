@@ -120,7 +120,7 @@ class agent_dreamer:
 
                 #add to buffer
                 for i,k in enumerate(done_indices):
-                    self.buffers[k].add(self.obs[k],self.rews[k],self.conts[k], action[i],latent[i],recurr[i],is_start_temp[i])
+                    self.buffers[k].add(self.obs[k],self.rews[k],self.conts[k], action[i],latent[i],recurr[i],is_start_temp[i],is_last=1.0)
 
                 print(f"total_steps:{self.total_envsteps}")
                 print(f"Episode Returns: {self.epsiode_returns}, Episode steps: {self.step_counts}")
@@ -209,7 +209,8 @@ class agent_dreamer:
                      'actions': batch['actions'],
                      'rewards': batch['rewards'],
                      'continues': batch['continues'],
-                     'is_start': batch['is_start']
+                     'is_start': batch['is_start'],
+                     'is_last': batch['is_last']
                      } 
         self._world_losses=losses  # [recon, rew, cont, dyn, rep], logged together with the behaviour losses
 
@@ -349,9 +350,7 @@ class agent_dreamer:
         with torch.no_grad():
             with torch.autocast("cuda",dtype=torch.bfloat16,enabled=self.use_bf16):
                 rep_slow,_=self.target_critic(self._rep_feat.detach())
-            rew,cont,is_start=batch['rewards'],batch['continues'],batch['is_start']
-            # last_t: step t ends its episode = step t+1 starts a new one (unknown for the final step -> 0)
-            last=torch.cat((is_start[:,1:],torch.zeros_like(is_start[:,:1])),dim=1)
+            rew,cont,last=batch['rewards'],batch['continues'],batch['is_last']   # last_t: step t ends its episode
             boot=imag_ret[:,0].reshape(B,T,1)
             live=cont*(1-1/self.horizon)
             ret=L.lambda_return_jax(rew,boot,live,0.95*(1-last))         # [B,T-1,1]
