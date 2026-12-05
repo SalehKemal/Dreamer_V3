@@ -1,12 +1,18 @@
 # Optimization notes (`optimize` branch)
 
-Goal: make the PyTorch DreamerV3 port faster **without changing the algorithm**.
-Every change below is either numerically equivalent to `main` (checked, see
-"Verification") or is an explicit, config-switchable choice that matches what
-the official JAX implementation does (bf16 compute, non-deterministic cuDNN).
+This branch has two parts:
 
-Places where this port differs from the JAX reference are **not** changed on
-this branch. They are listed at the end so you can decide which to adopt.
+* **Part 1: speed, same algorithm** (commits `8f4247f`, `df313a4`). Every change
+  is either numerically equivalent to `main` (checked, see "Verification") or an
+  explicit, config-switchable choice that matches what the official JAX
+  implementation does (bf16 compute, non-deterministic cuDNN). **2.1x faster.**
+* **Part 2: JAX fidelity** (commits `007816a`, `f680ecd`, `5a631a1`, `1633bf5`).
+  Fixes the 8 places where the port differed from `danijar/dreamerv3`. These
+  *do* change the algorithm, and also make it faster again (block GRU).
+  **3.1x faster than `main` in total.** See "Part 2" and the cartpole comparison
+  at the end.
+
+To get only Part 1, check out `df313a4`.
 
 ## Results
 
@@ -20,14 +26,18 @@ gradient steps (sampling + world model + actor + critic), after compile warm-up.
 | `main` | 337 | 2.97 | 1.0x |
 | `optimize`, fp32, deterministic cuDNN | 286 | 3.50 | 1.18x |
 | `optimize`, fp32 | 280 | 3.57 | 1.20x |
-| **`optimize`, bf16 (default)** | **158** | **6.31** | **2.13x** |
+| **`optimize` Part 1, bf16 (default)** | **158** | **6.31** | **2.13x** |
+| **`optimize` Part 2 (JAX fixes), bf16** | **110** | **9.12** | **3.07x** |
 
 Laptop GPU clocks drift with temperature, so absolute numbers move by ~10%
 between runs. Run back to back on a warm GPU, the ratio is the same:
 `main` 384 ms vs `optimize` (bf16) 180 ms, **2.13x**. Peak GPU memory: 2.2 GB
 (`main`) vs 2.4 GB (bf16) / 3.3 GB (fp32 with `cudnn.benchmark`).
 
-So a run of a given length should take **less than half the wall-clock time**.
+So a run of a given length should take **less than half the wall-clock time**
+after Part 1, and **about a third** after Part 2. Part 2 is faster because JAX's
+block-diagonal GRU has 4.3M weights instead of 15.7M in the layer that dominated
+the step. Peak GPU memory after Part 2: 1.3 GB.
 
 With `Replay_Ratio: 512` the loop runs ~2 gradient steps per vectorised env
 step, so wall-clock training time scales almost exactly with the learner speed.
@@ -87,7 +97,7 @@ states with **detached** actions. Now:
 
 Gradients are mathematically identical and the graph is much smaller.
 
-### 5. Tensor-core-friendly GRU matmul (`networks.py`, `rnn`)
+### 5. Tensor-core-friendly GRU matmul (`networks.py`, `rnn`); superseded by Part 2
 The GRU input `[h, z, a]` is 2048 + 512 + 1 = 2561 wide. cuBLAS can't use tensor
 cores for a non-multiple-of-8 inner dimension, so this, the largest matmul in
 the model (2561 x 6144, run 64x forward + backward per step), fell back to slow
@@ -190,17 +200,22 @@ relying on bf16 for thesis results (or set `precision: fp32`, still 1.2x faster)
   transposes, but was ~6% *slower* end to end on this GPU/PyTorch, so it was
   reverted.
 
-## Remaining bottleneck
-At batch 16 the 64-step GRU is memory-bandwidth bound. Each step reads the
-2568x6144 weight and, in backward, computes and accumulates a full-size weight
-gradient, so this single layer is still the largest cost. The exact fix that
-keeps the architecture would be a fused custom kernel. The natural fix is JAX's
-block-diagonal GRU (difference #4 below), which has ~3.6x fewer weights in that
-layer.
+## Part 2: JAX-fidelity fixes
+Checked against `danijar/dreamerv3` (main branch: `agent.py`, `rssm.py`,
+`configs.yaml`, `embodied/jax/opt.py`, `nets.py`). Each item below describes what
+`main` did; all 8 are now fixed. Commits:
 
-## Not changed: differences from the JAX reference
-Checked against `danijar/dreamerv3` (main). These change the learning algorithm,
-so they are left for you to decide on. Roughly ordered by likely impact.
+* `007816a`: #4 block GRU, #6 conv norm, #8 encoder scaling and RMSNorm formula
+* `f680ecd`: #5 optimizer bias correction
+* `5a631a1`: #1, #2, #3 imagination losses
+* `1633bf5`: #7 replay value loss, plus one joint update of world model, actor
+  and critic from a single summed loss (as JAX does; before, the world model
+  stepped first and imagination then used the updated model)
+
+Checkpoints from before `007816a` no longer load (the GRU changed). The metric
+dictionaries gain a `Repval loss` entry.
+
+What `main` did, in rough order of likely impact:
 
 1. **λ-return indexing is off by one.** JAX: `R_t = r_{t+1} + γ c_{t+1}((1-λ) V_{t+1} + λ R_{t+1})`,
    giving H returns for H+1 states. `loss.lamda_return` uses `r_t, c_t, V_t`, so
@@ -231,10 +246,52 @@ so they are left for you to decide on. Roughly ordered by likely impact.
 8. Minor: encoder input is `x/255` (JAX: `x/255 - 0.5`); RMSNorm is
    `x/(rms+eps)` (JAX: `x*rsqrt(mean(x^2)+eps)`, eps 1e-4).
 
-Already matching JAX: loss scales (dyn 1.0, rep 0.1), free nats 1, unimix 1%,
+Still not identical to JAX (small): the learned initial recurrent state
+(`tanh` of a trained parameter; JAX starts from zeros), and in the replay value
+loss the "episode ends here" flag of the last step in each sampled sequence is
+unknown (treated as 0; at most 1 of 64 steps, only at episode boundaries).
+
+Already matching JAX before: loss scales (dyn 1.0, rep 0.1), free nats 1, unimix 1%,
 symexp two-hot bins, AGC 0.3 / pmin 1e-3, lr 4e-5, eps 1e-20, warm-up 1000,
 percentile return normalisation (5/95, rate 0.01, limit 1), entropy 3e-4,
 slow-critic regulariser, size-12M dimensions.
+
+## Cartpole-swingup comparison: before vs after the JAX fixes
+One run each of dm_control `cartpole_swingup`, 100k env steps (25k gradient steps,
+train ratio as in config.yaml), seed 24, bf16, same machine (RTX 4070 Laptop), run
+back to back. "Before" is commit `df313a4` (speed-ups only); "after" is `1633bf5`
+(speed-ups + JAX fixes). Each eval point is the mean of the eval episodes; wall-clock
+includes env stepping, evaluation and the one-time `torch.compile`.
+
+| env steps | before: return | after: return |
+|---:|---:|---:|
+| 10k  |  75 |  75 |
+| 20k  | 178 | 167 |
+| 30k  | 130 | 218 |
+| 40k  | 160 | 295 |
+| 50k  | 218 | 350 |
+| 60k  | 330 | 418 |
+| 70k  | 331 | 389 |
+| 80k  | 387 | 568 |
+| 90k  | 415 | 570 |
+| 100k | 521 | 741 |
+
+| | before | after |
+|---|---:|---:|
+| final return (100k) | 521 ± 20 | **741 ± 3** |
+| mean of last 5 evals (84k–100k) | 483 | **601** |
+| first eval ≥ 300 | 62k steps / 43 min | **38k steps / 18 min** |
+| first eval ≥ 500 | 98k steps / 68 min | **74k steps / 36 min** |
+| total wall-clock | 70.9 min | **50.3 min** |
+| wall-clock per 1000 grad steps | 170 s | **120 s** |
+
+Reading this: the fixed version learns faster per env step and finishes the
+same budget in 29% less time (the block GRU is smaller and cheaper than the dense
+one). Both curves still rise at 100k; the published DreamerV3 reaches ~800+ on this
+task with more steps. Caveat: one seed per variant, so differences of ~50 return at
+a single eval point are within noise; the gap in time-to-threshold and in the last-5
+average is the more reliable signal. Run logs, plots, checkpoints and eval videos are in
+`~/Downloads/Research/dreamer_runs/{prefix,jaxfix}/` (not committed).
 
 ## How to reproduce
 ```bash
